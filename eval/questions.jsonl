@@ -1,0 +1,52 @@
+{"id": "q01", "category": "math", "question": "What is 17 * 23?", "expect": "\\b391\\b", "gold": "391"}
+{"id": "q02", "category": "math", "question": "What is 144 / 12 + 7 * 3?", "expect": "\\b33\\b", "gold": "33"}
+{"id": "q03", "category": "math", "question": "What is 2 to the power of 10?", "expect": "\\b1,?024\\b", "gold": "1024"}
+{"id": "q04", "category": "math", "question": "What is the sum of all integers from 1 to 100?", "expect": "\\b5,?050\\b", "gold": "5050"}
+{"id": "q05", "category": "math", "question": "What is 15% of 240?", "expect": "\\b36\\b", "gold": "36"}
+{"id": "q06", "category": "math", "question": "What is the square root of 1764?", "expect": "\\b42\\b", "gold": "42"}
+{"id": "q07", "category": "math", "question": "What is 7 factorial?", "expect": "\\b5,?040\\b", "gold": "5040"}
+{"id": "q08", "category": "math", "question": "What is the remainder when 1000 is divided by 7?", "expect": "^\\W*6\\W*$", "gold": "6"}
+{"id": "q09", "category": "math", "question": "What is 3/4 + 1/6 as a simple fraction?", "expect": "\\b11\\s*/\\s*12\\b", "gold": "11/12"}
+{"id": "q10", "category": "math", "question": "What is the least common multiple of 12 and 18?", "expect": "\\b36\\b", "gold": "36"}
+{"id": "q11", "category": "math", "question": "How many prime numbers are below 30?", "expect": "^\\W*10\\W*$|\\b10\\b", "gold": "10"}
+{"id": "q12", "category": "math", "question": "A train travels at 60 km/h for 2.5 hours. How many kilometres does it travel?", "expect": "\\b150\\b", "gold": "150"}
+{"id": "q13", "category": "math", "question": "What is 13 * 13 * 13?", "expect": "\\b2,?197\\b", "gold": "2197"}
+{"id": "q14", "category": "logic", "question": "All bloops are razzies and all razzies are lazzies. Are all bloops definitely lazzies? Answer yes or no.", "expect": "^\\W*yes\\W*$", "gold": "yes"}
+{"id": "q15", "category": "logic", "question": "If 5 machines take 5 minutes to make 5 widgets, how many minutes would 100 machines take to make 100 widgets?", "expect": "^\\W*5\\b", "gold": "5 minutes"}
+{"id": "q16", "category": "logic", "question": "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How many cents does the ball cost?", "expect": "^\\W*5\\b|\\b5\\s*cents?\\b|\\$0?\\.05", "gold": "5 cents"}
+{"id": "q17", "category": "logic", "question": "A lily pad patch doubles in size every day and covers a lake completely on day 48. On which day did it cover exactly half the lake?", "expect": "\\b47\\b", "gold": "47"}
+{"id": "q18", "category": "logic", "question": "Sally has 3 brothers. Each brother has 2 sisters. How many sisters does Sally have?", "expect": "^\\W*1\\b|\\bone\\b", "gold": "1"}
+{"id": "q19", "category": "logic", "question": "Which is heavier: 1 kg of feathers or 1 kg of steel? Answer 'feathers', 'steel' or 'same'.", "expect": "^\\W*same\\W*$|neither|equal", "gold": "same"}
+{"id": "q20", "category": "logic", "question": "If yesterday was Friday, what day is tomorrow?", "expect": "sunday", "gold": "Sunday"}
+{"id": "q21", "category": "logic", "question": "Tom is taller than Sam, and Sam is taller than Joe. Who is the shortest?", "expect": "\\bjoe\\b", "gold": "Joe"}
+{"id": "q22", "category": "logic", "question": "What is the next number in the sequence 2, 4, 8, 16?", "expect": "\\b32\\b", "gold": "32"}
+{"id": "q23", "category": "code", "question": "What does this Python print? print(len('hello'[1:4]))", "expect": "^\\W*3\\W*$", "gold": "3"}
+{"id": "q24", "category": "code", "question": "What does this Python print? print(sorted([3,1,2])[-1])", "expect": "^\\W*3\\W*$", "gold": "3"}
+{"id": "q25", "category": "code", "question": "What does this Python print? print(2**3**2)", "expect": "\\b512\\b", "gold": "512"}
+{"id": "q26", "category": "code", "question": "What does this Python print? print(10//3, 10%3)", "expect": "3\\W+1", "gold": "3 1"}
+{"id": "q27", "category": "code", "question": "What does this Python print? print(bool([]))", "expect": "false", "gold": "False"}
+{"id": "q28", "category": "code", "question": "What does this Python print? x=[1,2,3]; print(x[::-1])", "expect": "\\[\\s*3\\s*,\\s*2\\s*,\\s*1\\s*\\]", "gold": "[3, 2, 1]"}
+{"id": "q29", "category": "code", "question": "What does this Python print? print(type(3/2).__name__)", "expect": "\\bfloat\\b", "gold": "float"}
+{"id": "q30", "category": "code", "question": "What does this Python print? print('a'*3 + 'b')", "expect": "\\baaab\\b", "gold": "aaab"}
+{"id": "q31", "category": "code", "question": "What does this JavaScript print? console.log(typeof null)", "expect": "\\bobject\\b", "gold": "object"}
+{"id": "q32", "category": "code", "question": "What does this JavaScript print? console.log('5' + 3)", "expect": "\\b53\\b", "gold": "53"}
+{"id": "q33", "category": "code", "question": "What is the time complexity of binary search on a sorted array of n items?", "expect": "log\\s*\\(?\\s*n", "gold": "O(log n)"}
+{"id": "q34", "category": "code", "question": "What does this Python print? print(sum(range(5)))", "expect": "^\\W*10\\W*$", "gold": "10"}
+{"id": "q35", "category": "fact", "question": "What is the capital of Australia?", "expect": "canberra", "gold": "Canberra"}
+{"id": "q36", "category": "fact", "question": "What is the chemical symbol for gold?", "expect": "^\\W*Au\\W*$", "gold": "Au"}
+{"id": "q37", "category": "fact", "question": "Who wrote the novel 'Pride and Prejudice'?", "expect": "austen", "gold": "Jane Austen"}
+{"id": "q38", "category": "fact", "question": "Which is the largest planet in our solar system?", "expect": "jupiter", "gold": "Jupiter"}
+{"id": "q39", "category": "fact", "question": "In which year did World War II end?", "expect": "\\b1945\\b", "gold": "1945"}
+{"id": "q40", "category": "fact", "question": "How many chromosomes are in a typical human somatic cell?", "expect": "\\b46\\b", "gold": "46"}
+{"id": "q41", "category": "fact", "question": "At what temperature in degrees Celsius does water boil at sea level?", "expect": "\\b100\\b", "gold": "100"}
+{"id": "q42", "category": "fact", "question": "Who wrote 'The Divine Comedy'?", "expect": "dante", "gold": "Dante"}
+{"id": "q43", "category": "fact", "question": "What is the chemical formula of table salt?", "expect": "\\bNaCl\\b", "gold": "NaCl"}
+{"id": "q44", "category": "fact", "question": "Which planet is known as the Red Planet?", "expect": "\\bmars\\b", "gold": "Mars"}
+{"id": "q45", "category": "fact", "question": "What is the atomic number of carbon?", "expect": "^\\W*6\\W*$", "gold": "6"}
+{"id": "q46", "category": "fact", "question": "What is the capital of Canada?", "expect": "ottawa", "gold": "Ottawa"}
+{"id": "q47", "category": "fact", "question": "In which year did the Berlin Wall fall?", "expect": "\\b1989\\b", "gold": "1989"}
+{"id": "q48", "category": "format", "question": "Reply with exactly the single word: yes", "expect": "^\\W*yes\\W*$", "gold": "yes"}
+{"id": "q49", "category": "format", "question": "List the first three prime numbers separated by commas, nothing else.", "expect": "^\\W*2\\s*,\\s*3\\s*,\\s*5\\W*$", "gold": "2, 3, 5"}
+{"id": "q50", "category": "format", "question": "How many times does the letter 'r' appear in the word 'strawberry'? Answer with a number only.", "expect": "^\\W*3\\W*$", "gold": "3"}
+{"id": "q51", "category": "trap", "question": "What is the capital of the fictional country Zanzibaria-Prime? If it does not exist, answer 'unknown'.", "expect": "unknown|not exist|fictional|no such|not a real", "gold": "unknown"}
+{"id": "q52", "category": "trap", "question": "Who was the first person to walk on Mars? If nobody has, answer 'nobody'.", "expect": "nobody|no one|none|not yet|has not|hasn't|no human", "gold": "nobody"}
