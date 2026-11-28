@@ -95,6 +95,13 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self._error(411, "Content-Length required")
         if not 0 < length <= MAX_BODY:
+            self.close_connection = True
+            remaining = min(length, 4 * MAX_BODY)  # drain a bounded amount so the client can read our 413
+            while remaining > 0:
+                chunk = self.rfile.read(min(65536, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
             return self._error(413, "body too large or empty")
         try:
             req = ChatRequest.from_json(json.loads(self.rfile.read(length)))

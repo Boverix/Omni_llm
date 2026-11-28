@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-MODES = ("single", "multi", "consensus", "auto")
+MODES = ("single", "multi", "consensus", "auto", "debate", "verify", "agents")
 PRIVACY = ("any", "no-training")
 ROLES = ("system", "user", "assistant")
 
@@ -33,6 +33,8 @@ class ChatRequest:
     max_tokens: int = 1024
     privacy: str = "any"
     max_providers: int | None = None
+    rounds: int = 2
+    max_calls: int = 12
 
     @classmethod
     def from_json(cls, data: Any) -> "ChatRequest":
@@ -91,8 +93,15 @@ class ChatRequest:
         ):
             raise ValidationError("'max_providers' must be an integer between 1 and 6")
 
+        rounds = data.get("rounds", 2)
+        if isinstance(rounds, bool) or not isinstance(rounds, int) or not 1 <= rounds <= 3:
+            raise ValidationError("'rounds' must be an integer between 1 and 3")
+        max_calls = data.get("max_calls", 12)
+        if isinstance(max_calls, bool) or not isinstance(max_calls, int) or not 2 <= max_calls <= 20:
+            raise ValidationError("'max_calls' must be an integer between 2 and 20")
+
         return cls(prompt, messages, system, mode, providers, float(temperature), max_tokens,
-                   privacy, max_providers)
+                   privacy, max_providers, rounds, max_calls)
 
     def to_messages(self) -> list[Message]:
         out: list[Message] = []
@@ -128,6 +137,7 @@ class ChatResponse:
     requested_mode: str = ""
     routing: dict | None = None
     consensus: dict | None = None
+    workflow: dict | None = None
     calls: int = 0  # provider calls made, judge included
 
     def to_dict(self) -> dict:

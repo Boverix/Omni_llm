@@ -1,7 +1,7 @@
 # Multi-LLM Intelligence Engine (MIE)
 
 Personal, self-hosted tool that sends prompts to several free-tier LLM providers and compares their answers.
-**Status: Phase 2 (routing + consensus).** Single-user. **Python standard library only: no pip install, no Docker, no Node.js.**
+**Status: Phase 3 (agents, debate, verification).** Single-user. **Python standard library only: no pip install, no Docker, no Node.js.**
 
 > **Disclaimer:** Public code, provided as-is. If you run it, you alone are responsible for your API keys,
 > each provider's terms of service and quotas, and any data you send. Many free tiers may use prompts for
@@ -27,13 +27,19 @@ Find valid model ids for your key: `GET /api/providers/<name>/models`. A provide
     claim: agreements, contradictions (with who said what), unsupported claims, scores, open uncertainties and a
     consolidated answer. Falls back to a clearly labelled heuristic when no judge works.
   - `auto` - the router decides: simple prompts use one provider, complex ones escalate to `consensus`.
+  - `verify` - draft -> verification + critic reviewers (on other providers than the drafter) -> synthesis only if
+    real problems were found (about 3-4 calls).
+  - `agents` - like `verify`, but the pipeline follows the task kind: code adds a security reviewer, data and
+    research tasks use the data-analysis and research agents (about 4-6 calls).
+  - `debate` - 2-4 providers answer, critique each other for up to `rounds` rounds (stops early when nobody changes
+    position), then the judge consolidates.
 - **Routing** (`mie/routing.py`, no extra model calls): task kind/complexity, estimated context size, privacy
   requirement (`privacy: "no-training"`), provider health and cooldowns, local RPM headroom, observed latency, and
   capability tags you set per provider (`<NAME>_TAGS`, `<NAME>_CONTEXT`). Every response includes the ranking and
   why providers were excluded.
 - Per-provider health: circuit breaker, `Retry-After` cooldowns, local RPM guard, one bounded retry.
 - Web UI at `/`: side-by-side responses, final answer, contradictions, uncertainties, routing details.
-- Not implemented yet: debate and specialised agents (Phase 3), persistence/metrics (Phase 4).
+- Not implemented yet: persistence, metrics, deployment hardening (Phase 4).
 
 ### How consensus avoids the obvious traps
 - Agreement is **not** correctness: the reported agreement is lexical overlap, labelled as a diagnostic only.
@@ -43,8 +49,25 @@ Find valid model ids for your key: `GET /api/providers/<name>/models`. A provide
   to a provider you excluded.
 - Calls are bounded: judge attempts <= 2, one top-up round when too few providers answered.
 
+## Agents and workflows (Phase 3)
+Eight specialised agents are defined in `mie/agents.py` (role, system prompt, input format, output format, criteria):
+research, reasoning, coding, data analysis, verification, critic, security review, synthesis.
+Workflows are **fixed graphs under a hard call budget** (`max_calls`, default 12, max 20; retries and judge calls
+count). No agent chooses what runs next, and nothing executes model-generated code.
+
+- **Deterministic verification:** the verification agent lists plain arithmetic claims; `mie/tools.py` recomputes them
+  exactly (a restricted AST evaluator, not `eval`). A mismatch overrides the model's own "pass" verdict and forces a
+  revision. This is the only ground-truth signal in the pipeline.
+- **Independence:** reviewers run on providers other than the drafter, and on different providers from each other
+  when enough are available.
+- **Debate guards:** debaters see each other's answers as untrusted data under anonymous labels, are told not to
+  concede without a reason, and the budget always keeps one call for the judge.
+- **Honest limits:** the research agent has no web access, so it recalls model knowledge and is told never to invent
+  sources. Review is model-based apart from the arithmetic checks, so "no issues found" is not proof, and a debate
+  between models with shared training data can reinforce a shared error. Both caveats are included in every response.
+
 ## Evaluate before trusting it
-`python -m mie.evaluate --limit 20 --modes consensus,auto` runs 52 objectively checkable questions
+`python -m mie.evaluate --limit 20 --modes consensus,auto,verify,debate` runs 52 objectively checkable questions
 (`eval/questions.jsonl`) through every configured provider alone and through each mode, then prints accuracy,
 latency and provider calls, so you can see whether consensus actually beats your best single provider.
 It uses real quota (it prints an estimate and asks first). Small models and a small question set give noisy
@@ -52,9 +75,9 @@ results: treat differences of a few points as noise.
 
 ## API
 - `GET /api/health`, `GET /api/providers` (status; never includes keys), `GET /api/providers/{name}/models`
-- `POST /api/chat` with `{prompt | messages, system?, mode: "single"|"multi"|"consensus"|"auto", providers?,
-  privacy?: "any"|"no-training", max_providers?, temperature?, max_tokens?}`.
-  Response: `answer`, `results[]`, `routing`, `consensus` (when applicable), `calls`, `skipped`.
+- `POST /api/chat` with `{prompt | messages, system?, mode: "single"|"multi"|"consensus"|"auto"|"verify"|"agents"|"debate",
+  providers?, privacy?: "any"|"no-training", max_providers?, rounds? (1-3), max_calls? (2-20), temperature?, max_tokens?}`.
+  Response: `answer`, `results[]`, `routing`, `consensus` and `workflow` (stages, budget, warnings; when applicable), `calls`, `skipped`.
 
 If `APP_TOKEN` is set, send `Authorization: Bearer <token>`.
 
