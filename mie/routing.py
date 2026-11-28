@@ -17,6 +17,8 @@ KINDS = {
              "regex", "sql", "refactor", "unit test", "compile", "def ", "class ", "algorithm", "code"),
     "reasoning": ("prove", "step by step", "why ", "trade-off", "tradeoff", "calculate", "puzzle",
                   "how many", "logic", "deduce", "compare", "analy", "estimate", "probability"),
+    "data": ("csv", "dataset", "table", "average", "median", "correlation", "regression", "statistic",
+             "percentile", "outlier", "spreadsheet"),
     "research": ("latest", "news", "today", "recent", "sources", "cite", "research", "who is", "history of",
                  "statistics", "study", "studies"),
 }

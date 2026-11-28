@@ -10,4 +10,7 @@
 - Single-user personal tool; no multi-tenant auth. Persistence, when needed: `sqlite3`.
 - Skill: `.claude/skills/analista-programmatore-mie` describes the workflow for changes here.
 - Consensus claims must be backed by `python -m mie.evaluate` results; agreement is never reported as correctness.
-- Roadmap: Phase 1-2 done; Phase 3 agents/debate (bounded workflows), Phase 4 sqlite persistence, metrics, hardening.
+- Workflows (`mie/workflows.py`) are fixed graphs under `Budget`; never let a model choose the next step or run model-generated code.
+  Model output is untrusted: wrap it in delimiters (`agents.wrap`) before passing it to another model.
+- Tools (`mie/tools.py`) must never raise anything but `ToolError`; add a regression test for each pathological input found.
+- Roadmap: Phases 1-3 done; Phase 4 sqlite persistence, metrics, hardening.

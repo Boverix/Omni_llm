@@ -23,7 +23,7 @@ ul{margin:.3rem 0;padding-left:1.2rem}details{margin-top:.5rem}
 <div id="providers" class="row"></div>
 <textarea id="prompt" placeholder="Ask something..."></textarea>
 <div class="row">
-  <select id="mode"><option value="auto">Auto (router decides)</option><option value="consensus">Consensus (compare + judge)</option><option value="multi">Multi AI (parallel)</option><option value="single">Single AI (failover)</option></select>
+  <select id="mode"><option value="auto">Auto (router decides)</option><option value="consensus">Consensus (compare + judge)</option><option value="verify">Verify (draft + review + fix)</option><option value="agents">Agents (pipeline by task)</option><option value="debate">Debate (rounds + judge)</option><option value="multi">Multi AI (parallel)</option><option value="single">Single AI (failover)</option></select>
   <select id="privacy"><option value="any">Any provider</option><option value="no-training">No-training providers only</option></select>
   <input id="token" type="password" placeholder="App token (if set)" autocomplete="off">
   <button id="send">Send</button><span id="status" class="meta"></span>
@@ -61,6 +61,17 @@ $("send").onclick=async()=>{
   }catch(e){$("status").textContent="Error: "+e}finally{$("send").disabled=false;loadProviders()}
 };
 const li=a=>a&&a.length?"<ul>"+a.map(x=>"<li>"+esc(x)+"</li>").join("")+"</ul>":"<span class=meta> none</span>";
+function renderWorkflow(w){
+  if(!w)return "";
+  let h=`<details open><summary>Workflow: ${esc(w.name)} · budget ${w.budget.used}/${w.budget.max_calls} calls${w.revised?" · <b>answer revised</b>":""}${w.converged?" · converged":""}${w.rounds_run!==undefined?" · "+w.rounds_run+" debate round(s)":""}</summary>`;
+  h+="<ul>"+w.stages.map(s=>`<li><b>${esc(s.agent)}</b>${s.round!==null&&s.round!==undefined?" r"+s.round:""} → ${s.ok?esc(s.provider)+" <span class=meta>"+s.latency_ms+"ms</span>":'<span class=bad>'+esc(s.error||"failed")+'</span>'}${s.note?' <span class=warn>'+esc(s.note)+'</span>':''}</li>`).join("")+"</ul>";
+  if(w.revision_reasons&&w.revision_reasons.length)h+="<div><b>Why it was revised</b>"+li(w.revision_reasons)+"</div>";
+  if(w.tool_checks&&w.tool_checks.length)h+="<div><b>Arithmetic checks (deterministic)</b>"+li(w.tool_checks.map(c=>c.expression+" = "+c.computed+" vs claimed "+c.claimed+" → "+(c.match===true?"OK":c.match===false?"MISMATCH":"unverifiable")))+"</div>";
+  if(w.open_issues&&w.open_issues.length)h+="<div><b>Open issues</b>"+li(w.open_issues)+"</div>";
+  (w.warnings||[]).forEach(x=>h+=`<div class=warn>⚠ ${esc(x)}</div>`);
+  if(w.caveat)h+=`<div class=meta>${esc(w.caveat)}</div>`;
+  return h+"</details>";
+}
 function renderFinal(d){
   const r=d.routing,c=d.consensus;let h="";
   if(c||d.answer){
@@ -73,7 +84,7 @@ function renderFinal(d){
       h+="<details><summary>Unsupported claims ("+c.unsupported_claims.length+")</summary>"+li(c.unsupported_claims.map(u=>nm([u.response])+": "+u.claim))+"</details>";
       h+="<details><summary>Agreements</summary>"+li(c.agreements)+"</details><details open><summary>Open uncertainties</summary>"+li(c.uncertainties)+"</details>";
     }
-    h+="</div>";
+    h+=renderWorkflow(d.workflow)+"</div>";
   }
   if(r)h+=`<details><summary class=meta>Routing: ${esc(r.profile.kinds.join("+"))}, ${esc(r.profile.complexity)} complexity, ~${r.profile.est_tokens} tokens</summary>${li(r.ranking.map(x=>x.provider+" score "+x.score+" ("+x.reasons.join(", ")+")").concat(Object.entries(r.excluded).map(([k,v])=>"excluded "+k+": "+v)))}</details>`;
   $("final").innerHTML=h;

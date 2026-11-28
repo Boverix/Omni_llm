@@ -67,7 +67,8 @@ def estimate_calls(cfgs: list[dict], n_providers: int, n_questions: int) -> int:
     per = 0
     for c in cfgs:
         mode = c["request"]["mode"]
-        per += {"single": 1, "auto": 2, "consensus": min(3, n_providers) + 1}.get(mode, 1)
+        per += {"single": 1, "auto": 2, "consensus": min(3, n_providers) + 1,
+                "verify": 4, "agents": 5, "debate": 3 * min(3, n_providers) + 1}.get(mode, 1)  # typical, not worst case
     return per * n_questions
 
 
@@ -111,7 +112,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--questions", type=Path, default=DEFAULT_QUESTIONS)
     ap.add_argument("--limit", type=int, default=None, help="use only the first N questions")
-    ap.add_argument("--modes", default="consensus,auto", help="comma list of modes to compare (besides each provider alone)")
+    ap.add_argument("--modes", default="consensus,auto", help="comma list of modes to compare besides each provider alone, e.g. consensus,verify,debate,agents")
     ap.add_argument("--delay", type=float, default=0.0, help="seconds to wait between questions (rate limits)")
     ap.add_argument("--out", type=Path, default=Path("eval-report.json"))
     ap.add_argument("--yes", action="store_true", help="skip the quota confirmation")
