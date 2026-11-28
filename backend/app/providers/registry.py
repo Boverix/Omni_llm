@@ -1,0 +1,65 @@
+"""Provider presets and construction from environment variables.
+
+A provider is enabled only when BOTH `<NAME>_API_KEY` and `<NAME>_MODEL` are set.
+No model ids are hardcoded: providers rename and retire models, so you choose them
+(use GET /api/providers/{name}/models to list what your key can actually access).
+Endpoints below are the providers' documented OpenAI-compatible bases at time of
+writing - verify against current docs if a provider starts returning 404s.
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+import httpx
+
+from app.providers.base import Provider
+from app.providers.openai_compat import OpenAICompatProvider
+
+
+@dataclass(frozen=True)
+class Preset:
+    name: str
+    base_url: str
+    privacy: str = "unknown"
+
+
+PRESETS: dict[str, Preset] = {p.name: p for p in [
+    Preset("gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "may-train"),
+    Preset("groq", "https://api.groq.com/openai/v1"),
+    Preset("openrouter", "https://openrouter.ai/api/v1"),
+    Preset("sambanova", "https://api.sambanova.ai/v1"),
+    Preset("cerebras", "https://api.cerebras.ai/v1"),
+    # Cloudflare needs the account id in the URL; handled below.
+    Preset("cloudflare", "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1"),
+]}
+
+
+def build_providers(env: dict[str, str] | None = None, client: httpx.AsyncClient | None = None) -> dict[str, Provider]:
+    env = os.environ if env is None else env
+    client = client or httpx.AsyncClient()
+    out: dict[str, Provider] = {}
+    for name, preset in PRESETS.items():
+        key = env.get(f"{name.upper()}_API_KEY", "").strip()
+        model = env.get(f"{name.upper()}_MODEL", "").strip()
+        if not key or not model:
+            continue
+        base = preset.base_url
+        if "{CLOUDFLARE_ACCOUNT_ID}" in base:
+            acct = env.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+            if not acct:
+                continue
+            base = base.replace("{CLOUDFLARE_ACCOUNT_ID}", acct)
+        base = env.get(f"{name.upper()}_BASE_URL", base)
+        rpm = env.get(f"{name.upper()}_RPM", "").strip()
+        out[name] = OpenAICompatProvider(
+            name, base, key, model,
+            privacy=env.get(f"{name.upper()}_PRIVACY", preset.privacy),
+            rpm_limit=int(rpm) if rpm.isdigit() else None,
+            client=client,
+        )
+    return out
+
+
+def configured_names(env: dict[str, str] | None = None) -> list[str]:
+    return list(build_providers(env))

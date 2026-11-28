@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MIE - Multi-LLM Intelligence Engine</title>
+<style>
+:root{color-scheme:light dark;font-family:system-ui,sans-serif}
+body{margin:0;padding:1rem;max-width:1200px;margin-inline:auto}
+textarea,select,input,button{font:inherit;padding:.5rem;border-radius:6px;border:1px solid #8886}
+textarea{width:100%;box-sizing:border-box;min-height:6rem}
+.row{display:flex;gap:.75rem;flex-wrap:wrap;align-items:center;margin:.6rem 0}
+button{cursor:pointer;background:#2563eb;color:#fff;border:0;padding:.55rem 1.1rem}
+button:disabled{opacity:.5}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:.8rem}
+.card{border:1px solid #8886;border-radius:8px;padding:.8rem}
+.card.err{border-color:#dc2626}
+.meta{font-size:.8rem;opacity:.75}
+pre{white-space:pre-wrap;word-wrap:break-word;margin:.5rem 0 0;font:inherit}
+.pill{display:inline-block;padding:.1rem .5rem;border-radius:99px;font-size:.75rem;border:1px solid #8886;margin-right:.3rem}
+.ok{color:#16a34a}.bad{color:#dc2626}
+</style></head><body>
+<h1>Multi-LLM Intelligence Engine</h1>
+<div id="providers" class="row"></div>
+<textarea id="prompt" placeholder="Ask something..."></textarea>
+<div class="row">
+  <select id="mode"><option value="multi">Multi AI (parallel)</option><option value="single">Single AI (failover)</option></select>
+  <input id="token" type="password" placeholder="App token (if set)" autocomplete="off">
+  <button id="send">Send</button><span id="status" class="meta"></span>
+</div>
+<div id="out" class="grid"></div>
+<script>
+const $=id=>document.getElementById(id);
+const hdr=()=>({"Content-Type":"application/json",...($("token").value?{Authorization:"Bearer "+$("token").value}:{})});
+const esc=s=>{const d=document.createElement("div");d.textContent=s;return d.innerHTML};
+let selected=new Set();
+async function loadProviders(){
+  const r=await fetch("/api/providers",{headers:hdr()});
+  if(!r.ok){$("providers").textContent="Providers: "+r.status+" (enter token?)";return}
+  const ps=await r.json();selected=new Set(ps.map(p=>p.name));
+  $("providers").innerHTML=ps.length?"":"<span class=bad>No providers configured - see .env.example</span>";
+  ps.forEach(p=>{const l=document.createElement("label");
+    l.innerHTML=`<input type=checkbox checked data-n="${esc(p.name)}"> ${esc(p.name)} <span class=meta>${esc(p.model)} ${p.available?'<span class=ok>●</span>':'<span class=bad>● '+esc(p.unavailable_reason||'')+'</span>'}</span>`;
+    l.querySelector("input").onchange=e=>e.target.checked?selected.add(p.name):selected.delete(p.name);
+    $("providers").append(l)});
+}
+$("token").onchange=loadProviders;
+$("send").onclick=async()=>{
+  const prompt=$("prompt").value.trim();if(!prompt)return;
+  $("send").disabled=true;$("status").textContent="Working...";$("out").innerHTML="";
+  try{
+    const r=await fetch("/api/chat",{method:"POST",headers:hdr(),body:JSON.stringify({prompt,mode:$("mode").value,providers:[...selected]})});
+    const d=await r.json();
+    if(!r.ok){$("status").textContent="Error: "+(typeof d.detail==="string"?d.detail:JSON.stringify(d.detail));return}
+    $("status").textContent="Attempted: "+d.attempted.join(", ")+(Object.keys(d.skipped).length?" | skipped: "+Object.entries(d.skipped).map(([k,v])=>k+" ("+v+")").join(", "):"");
+    d.results.forEach(x=>{const c=document.createElement("div");c.className="card"+(x.ok?"":" err");
+      c.innerHTML=`<b>${esc(x.provider)}</b> <span class=meta>${esc(x.model)} · ${x.latency_ms}ms${x.usage.total_tokens?" · "+x.usage.total_tokens+" tok":""}</span><pre>${esc(x.ok?x.text:"["+x.error_kind+"] "+x.error)}</pre>`;
+      $("out").append(c)});
+  }catch(e){$("status").textContent="Error: "+e}finally{$("send").disabled=false;loadProviders()}
+};
+loadProviders();
+</script></body></html>
