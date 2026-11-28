@@ -4,8 +4,8 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from app.providers.base import Provider, ProviderError
-from app.schemas import ChatRequest, ChatResponse, Mode, ProviderResult
+from mie.providers.base import Provider, ProviderError
+from mie.schemas import ChatRequest, ChatResponse, ProviderResult
 
 log = logging.getLogger("mie.orchestrator")
 
@@ -67,7 +67,7 @@ async def run_chat(
     results: list[ProviderResult] = []
     attempted: list[str] = []
 
-    if req.mode is Mode.single:
+    if req.mode == "single":
         # Failover down the ordered list until one succeeds.
         for p in usable:
             attempted.append(p.name)

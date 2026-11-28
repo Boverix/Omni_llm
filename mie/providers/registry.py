@@ -11,10 +11,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
-import httpx
-
-from app.providers.base import Provider
-from app.providers.openai_compat import OpenAICompatProvider
+from mie.providers.base import Provider
+from mie.providers.openai_compat import OpenAICompatProvider
 
 
 @dataclass(frozen=True)
@@ -35,9 +33,8 @@ PRESETS: dict[str, Preset] = {p.name: p for p in [
 ]}
 
 
-def build_providers(env: dict[str, str] | None = None, client: httpx.AsyncClient | None = None) -> dict[str, Provider]:
+def build_providers(env: dict[str, str] | None = None) -> dict[str, Provider]:
     env = os.environ if env is None else env
-    client = client or httpx.AsyncClient()
     out: dict[str, Provider] = {}
     for name, preset in PRESETS.items():
         key = env.get(f"{name.upper()}_API_KEY", "").strip()
@@ -56,7 +53,6 @@ def build_providers(env: dict[str, str] | None = None, client: httpx.AsyncClient
             name, base, key, model,
             privacy=env.get(f"{name.upper()}_PRIVACY", preset.privacy),
             rpm_limit=int(rpm) if rpm.isdigit() else None,
-            client=client,
         )
     return out
 

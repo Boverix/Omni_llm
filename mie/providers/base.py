@@ -1,13 +1,15 @@
 """Provider abstraction: errors, rate/quota tracking and circuit breaking."""
 from __future__ import annotations
 
+import functools
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable
 
-from app.schemas import Message, ProviderResult
+from mie.schemas import Message, ProviderResult
 
 
 class ProviderError(Exception):
@@ -17,11 +19,19 @@ class ProviderError(Exception):
         self.retry_after = retry_after
 
 
+def _locked(fn):
+    @functools.wraps(fn)
+    def wrapper(self, *a, **k):
+        with self._lock:
+            return fn(self, *a, **k)
+    return wrapper
+
+
 @dataclass
 class ProviderHealth:
     """Per-provider state: sliding-window RPM limit, cooldowns and a circuit breaker.
 
-    `clock` is injectable so tests do not sleep.
+    Thread-safe (the HTTP server is threaded). `clock` is injectable so tests do not sleep.
     """
     rpm_limit: int | None = None
     failure_threshold: int = 3
@@ -33,13 +43,15 @@ class ProviderHealth:
     total_errors: int = 0
     last_error: str | None = None
     last_latency_ms: int | None = None
-    _calls: deque = field(default_factory=deque)
+    _calls: deque = field(default_factory=deque, repr=False)
+    _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     def _prune(self) -> None:
         cutoff = self.clock() - 60
         while self._calls and self._calls[0] < cutoff:
             self._calls.popleft()
 
+    @_locked
     def unavailable_reason(self) -> str | None:
         now = self.clock()
         if now < self.cooldown_until:
@@ -50,14 +62,17 @@ class ProviderHealth:
                 return f"local RPM limit ({self.rpm_limit}) reached"
         return None
 
+    @_locked
     def record_attempt(self) -> None:
         self._calls.append(self.clock())
         self.total_calls += 1
 
+    @_locked
     def record_success(self, latency_ms: int) -> None:
         self.consecutive_failures = 0
         self.last_latency_ms = latency_ms
 
+    @_locked
     def record_failure(self, err: ProviderError) -> None:
         self.total_errors += 1
         self.last_error = f"{err.kind}: {err}"[:200]
@@ -65,17 +80,19 @@ class ProviderHealth:
             return  # caller's fault, not the provider's health
         self.consecutive_failures += 1
         if err.kind == "auth":
-            self.cooldown_until = self.clock() + 3600  # bad key will not fix itself
+            self.cooldown_until = self.clock() + 3600  # a bad key will not fix itself
         elif err.kind == "rate_limit":
             self.cooldown_until = self.clock() + (err.retry_after or self.open_seconds)
         elif self.consecutive_failures >= self.failure_threshold:
             self.cooldown_until = self.clock() + self.open_seconds
 
+    @_locked
     def snapshot(self) -> dict:
         self._prune()
+        reason = self.unavailable_reason()
         return {
-            "available": self.unavailable_reason() is None,
-            "unavailable_reason": self.unavailable_reason(),
+            "available": reason is None,
+            "unavailable_reason": reason,
             "calls_last_minute": len(self._calls),
             "rpm_limit": self.rpm_limit,
             "total_calls": self.total_calls,
@@ -89,7 +106,7 @@ class Provider(ABC):
     """Interface every provider adapter implements."""
     name: str
     model: str
-    privacy: str  # "no-training" | "may-train" | "unknown" - informational, used by routing later
+    privacy: str  # "no-training" | "may-train" | "unknown" - used by routing in Phase 2
     health: ProviderHealth
 
     @abstractmethod
