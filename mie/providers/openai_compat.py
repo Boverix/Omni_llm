@@ -46,6 +46,11 @@ def _urllib_transport(req: urllib.request.Request, timeout: float) -> tuple[int,
         raise ProviderError("network", type(e).__name__) from e
 
 
+def _count(v) -> int | None:
+    """Provider-supplied counters are untrusted: keep only plain non-negative integers."""
+    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 10**12 else None
+
+
 def _retry_after(headers: dict) -> float | None:
     try:
         return min(max(float(headers["retry-after"]), 1.0), 3600.0)
@@ -131,8 +136,9 @@ class OpenAICompatProvider(Provider):
         return ProviderResult(
             provider=self.name, model=self.model, ok=True, text=text,
             latency_ms=int((time.monotonic() - start) * 1000),
-            usage={k: u.get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens")},
-            finish_reason=choice.get("finish_reason"),
+            usage={k: _count(u.get(k)) if isinstance(u, dict) else None
+                   for k in ("prompt_tokens", "completion_tokens", "total_tokens")},
+            finish_reason=fr[:40] if isinstance(fr := choice.get("finish_reason"), str) else None,
         )
 
     async def list_models(self, timeout: float = 15.0) -> list[str]:

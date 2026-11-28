@@ -35,6 +35,7 @@ class ChatRequest:
     max_providers: int | None = None
     rounds: int = 2
     max_calls: int = 12
+    allow_sensitive: bool = False
 
     @classmethod
     def from_json(cls, data: Any) -> "ChatRequest":
@@ -100,8 +101,12 @@ class ChatRequest:
         if isinstance(max_calls, bool) or not isinstance(max_calls, int) or not 2 <= max_calls <= 20:
             raise ValidationError("'max_calls' must be an integer between 2 and 20")
 
+        allow = data.get("allow_sensitive", False)
+        if not isinstance(allow, bool):
+            raise ValidationError("'allow_sensitive' must be true or false")
+
         return cls(prompt, messages, system, mode, providers, float(temperature), max_tokens,
-                   privacy, max_providers, rounds, max_calls)
+                   privacy, max_providers, rounds, max_calls, allow)
 
     def to_messages(self) -> list[Message]:
         out: list[Message] = []

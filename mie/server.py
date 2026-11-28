@@ -1,4 +1,4 @@
-"""HTTP server on http.server (stdlib). Single-user; optional bearer token."""
+"""HTTP server on http.server (stdlib). Single-user; optional bearer token; hardened request gate."""
 from __future__ import annotations
 
 import asyncio
@@ -7,36 +7,46 @@ import json
 import logging
 import time
 import uuid
-from urllib.parse import parse_qs, urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 from mie.calls import REQUEST_ID
 from mie.orchestrator import run_chat
 from mie.providers.base import Provider, ProviderError
 from mie.schemas import ChatRequest, ValidationError
+from mie.security import Security
 from mie.telemetry import Telemetry
 
 log = logging.getLogger("mie.server")
-INDEX = Path(__file__).parent / "static" / "index.html"
+STATIC_DIR = Path(__file__).parent / "static"
+# Whitelist: only these files are ever served, so there is no path to traverse.
+STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
+          "/static/app.js": ("app.js", "application/javascript; charset=utf-8"),
+          "/static/app.css": ("app.css", "text/css; charset=utf-8")}
 MAX_BODY = 1_000_000
+CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; "
+       "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, addr, providers: dict[str, Provider], token: str = "", telemetry: Telemetry | None = None):
+    def __init__(self, addr, providers: dict[str, Provider], token: str = "", telemetry: Telemetry | None = None,
+                 security: Security | None = None):
         super().__init__(addr, Handler)
-        self.providers = providers
-        self.token = token
-        self.telemetry = telemetry
+        self.providers, self.token, self.telemetry = providers, token, telemetry
+        self.security = security or Security()
+        self.security.bind(self.server_port)
 
 
 class Handler(BaseHTTPRequestHandler):
     server: Server
     server_version = "mie"
+    sys_version = ""
+    timeout = 30  # idle socket timeout: stops slow-loris style connections from holding threads
 
-    def log_message(self, fmt, *args):  # request line only; never bodies
+    def log_message(self, fmt, *args):  # request line only; never bodies or query strings
         log.info("%s %s", self.command, self.path.split("?")[0])
 
     # -- helpers --------------------------------------------------------
@@ -48,36 +58,95 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("X-Frame-Options", "DENY")
         if ctype.startswith("text/html"):
-            self.send_header("Content-Security-Policy", "default-src 'self' 'unsafe-inline'")
+            self.send_header("Content-Security-Policy", CSP)
         self.end_headers()
         self.wfile.write(body)
 
     def _json(self, status: int, obj, headers: dict | None = None) -> None:
         self._send(status, json.dumps(obj).encode(), headers=headers)
 
-    def _error(self, status: int, detail: str) -> None:
-        self._json(status, {"detail": detail})
+    def _error(self, status: int, detail: str, headers: dict | None = None, **extra) -> None:
+        self._json(status, {"detail": detail, **extra}, headers)
 
-    def _authorized(self) -> bool:
-        if not self.server.token:
-            return True  # no token configured: intended for localhost only
-        supplied = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
-        return hmac.compare_digest(supplied.encode(), self.server.token.encode())
+    def _retry(self, status: int, detail: str, wait: float) -> None:
+        self._error(status, detail, {"Retry-After": str(max(1, int(wait + 0.999)))})
+
+    def _client(self) -> str:
+        return self.server.security.client_key(self.client_address[0], self.headers.get("X-Forwarded-For"))
+
+    def _run(self, fn) -> None:
+        try:
+            fn()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.close_connection = True
+        except Exception as e:  # never leak internals; log the type only (messages can contain user text)
+            log.error("unhandled %s in %s", type(e).__name__, self.command)
+            try:
+                self._error(500, "internal error")
+            except Exception:
+                self.close_connection = True
+
+    # -- request gate ---------------------------------------------------
+    def _gate(self, path: str, *, needs_auth: bool, chat: bool = False) -> bool:
+        """Host -> origin -> rate limit -> auth (with lockout). Sends the error response itself."""
+        sec = self.server.security
+        host = self.headers.get("Host")
+        if not sec.host_ok(host):
+            self._error(403, "host not allowed")
+            return False
+        if self.command != "GET" and not sec.origin_ok(self.headers.get("Origin"), host):
+            self._error(403, "cross-origin request refused")
+            return False
+        client = self._client()
+        wait = sec.rate.allow(client) if path.startswith("/api/") else 0.0
+        if not wait and chat:
+            wait = sec.chat_rate.allow(client)
+        if wait:
+            self._retry(429, "rate limit exceeded", wait)
+            return False
+        if needs_auth and self.server.token:
+            locked = sec.guard.retry_after(client)
+            if locked:
+                self._retry(429, "too many failed attempts; locked out", locked)
+                return False
+            supplied = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+            if not hmac.compare_digest(supplied.encode(), self.server.token.encode()):
+                sec.guard.failure(client)
+                self._error(401, "invalid or missing token")
+                return False
+            sec.guard.success(client)
+        return True
 
     # -- routes ---------------------------------------------------------
     def do_GET(self) -> None:
+        self._run(self._get)
+
+    def do_POST(self) -> None:
+        self._run(self._post)
+
+    def _get(self) -> None:
         url = urlparse(self.path)
         path, query = url.path.rstrip("/") or "/", parse_qs(url.query)
-        num = lambda k, d, lo, hi: max(lo, min(hi, int(query.get(k, [d])[0]))) if query.get(k, [str(d)])[0].lstrip("-").isdigit() else d
-        if path == "/":
-            return self._send(200, INDEX.read_bytes(), "text/html; charset=utf-8")
-        if path == "/api/health":
-            return self._json(200, {"status": "ok", "providers": len(self.server.providers)})
+
+        def num(key: str, default: int, lo: int, hi: int) -> int:
+            v = query.get(key, [str(default)])[0]
+            return max(lo, min(hi, int(v))) if v.lstrip("-").isdigit() else default
+
+        if path in STATIC:
+            if not self._gate(path, needs_auth=False):
+                return
+            name, ctype = STATIC[path]
+            return self._send(200, (STATIC_DIR / name).read_bytes(), ctype)
         if not path.startswith("/api/"):
             return self._error(404, "not found")
-        if not self._authorized():
-            return self._error(401, "invalid or missing token")
+        if not self._gate(path, needs_auth=path != "/api/health"):
+            return
+        if path == "/api/health":
+            return self._json(200, {"status": "ok", "providers": len(self.server.providers)})
         if path == "/api/providers":
             return self._json(200, [
                 {"name": p.name, "model": p.model, "privacy": p.privacy, **p.health.snapshot()}
@@ -109,12 +178,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"provider": p.name, "models": models})
         self._error(404, "not found")
 
-    def do_POST(self) -> None:
+    def _post(self) -> None:
         path = self.path.split("?")[0].rstrip("/")
         if path not in ("/api/chat", "/api/purge"):
             return self._error(404, "not found")
-        if not self._authorized():
-            return self._error(401, "invalid or missing token")
+        if not self._gate(path, needs_auth=True, chat=path == "/api/chat"):
+            return
         try:
             length = int(self.headers.get("Content-Length", ""))
         except ValueError:
@@ -128,26 +197,43 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 remaining -= len(chunk)
             return self._error(413, "body too large or empty")
+        raw = self.rfile.read(length)
         if path == "/api/purge":
-            return self._purge(self.rfile.read(length))
+            return self._purge(raw)
         try:
-            req = ChatRequest.from_json(json.loads(self.rfile.read(length)))
-        except (ValueError, UnicodeDecodeError) as e:  # JSONDecodeError and ValidationError are ValueErrors
+            req = ChatRequest.from_json(json.loads(raw))
+        except (ValueError, UnicodeDecodeError, RecursionError) as e:  # JSONDecodeError and ValidationError are ValueErrors
             return self._error(422, str(e) if isinstance(e, ValidationError) else "invalid JSON")
         if not self.server.providers:
             return self._error(503, "no providers configured - see .env.example")
-        rid = uuid.uuid4().hex[:12]
-        REQUEST_ID.set(rid)
-        start = time.monotonic()
-        resp = asyncio.run(run_chat(req, self.server.providers))
-        ms = int((time.monotonic() - start) * 1000)
+
+        sec = self.server.security
+        findings, masked = sec.check_request(req)
+        if findings and sec.sensitive_mode == "block":
+            return self._error(422, "request contains what looks like secrets or card numbers; nothing was sent to any "
+                                    "provider. Remove them, or resend with \"allow_sensitive\": true if this is intended.",
+                               findings=findings)
+        if not sec.slots.acquire(blocking=False):
+            return self._retry(503, "too many concurrent requests", 1)
+        try:
+            rid = uuid.uuid4().hex[:12]
+            REQUEST_ID.set(rid)
+            start = time.monotonic()
+            resp = asyncio.run(run_chat(req, self.server.providers))
+            ms = int((time.monotonic() - start) * 1000)
+        finally:
+            sec.slots.release()
         if self.server.telemetry:
             try:
                 self.server.telemetry.record_run(req, resp, rid, ms)
             except Exception:  # persistence problems must never fail the user's request
-                log.exception("could not record run")
-        log.info("chat rid=%s mode=%s calls=%d ms=%d answered=%s", rid, resp.mode, resp.calls, ms, resp.answer is not None)
-        self._json(200, {**resp.to_dict(), "request_id": rid}, headers={"X-Request-Id": rid})
+                log.error("could not record run")
+        log.info("chat rid=%s mode=%s calls=%d ms=%d answered=%s masked=%d", rid, resp.mode, resp.calls, ms,
+                 resp.answer is not None, masked)
+        body = {**resp.to_dict(), "request_id": rid}
+        if masked:
+            body["sensitive_masked"] = [{"kind": f["kind"], "where": f["where"]} for f in findings]
+        self._json(200, body, headers={"X-Request-Id": rid})
 
     def _purge(self, raw: bytes) -> None:
         tel = self.server.telemetry
@@ -162,6 +248,6 @@ class Handler(BaseHTTPRequestHandler):
                 cutoff = time.time() - days * 86400
             else:
                 raise ValueError
-        except (ValueError, AttributeError):
+        except (ValueError, AttributeError, RecursionError):
             return self._error(422, "send {\"all\": true} or {\"older_than_days\": N}")
         self._json(200, {"deleted": tel.store.purge(cutoff)})

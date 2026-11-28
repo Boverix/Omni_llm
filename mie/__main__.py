@@ -5,6 +5,7 @@ import sys
 
 from mie.config import load_env_file
 from mie.providers.registry import build_providers
+from mie.security import from_env, startup_problems
 from mie.server import Server
 from mie.store import Store
 from mie.telemetry import Telemetry
@@ -13,12 +14,17 @@ from mie.telemetry import Telemetry
 def main() -> int:
     load_env_file(os.environ.get("MIE_ENV_FILE", ".env"))
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(name)s %(message)s")
+    env_file = os.environ.get("MIE_ENV_FILE", ".env")
     host, port = os.environ.get("HOST", "127.0.0.1"), int(os.environ.get("PORT", "8000"))
     token = os.environ.get("APP_TOKEN", "")
-    providers = build_providers()
-    if host not in ("127.0.0.1", "localhost", "::1") and not token:
-        print("Refusing to listen on a non-local address without APP_TOKEN set.", file=sys.stderr)
+    errors, warnings = startup_problems(dict(os.environ), host, env_file)
+    for w in warnings:
+        print("WARNING:", w, file=sys.stderr)
+    if errors:
+        for e in errors:
+            print("ERROR:", e, file=sys.stderr)
         return 2
+    providers = build_providers()
     db = os.environ.get("MIE_DB", "mie.db")
     content = os.environ.get("STORE_CONTENT", "") == "1"
     days = os.environ.get("MIE_RETENTION_DAYS", "")
@@ -29,7 +35,7 @@ def main() -> int:
           f"{'; retention ' + days + ' days' if days.isdigit() else ''}")
     print(f"MIE listening on http://{host}:{port}  providers: {', '.join(providers) or 'none (see .env.example)'}")
     try:
-        Server((host, port), providers, token, telemetry).serve_forever()
+        Server((host, port), providers, token, telemetry, from_env(dict(os.environ))).serve_forever()
     except KeyboardInterrupt:
         pass
     return 0

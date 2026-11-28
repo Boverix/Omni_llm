@@ -26,6 +26,12 @@ MIGRATIONS = [
 ]
 
 
+PURGE_SQL = {  # constant statements: no string building anywhere near user input
+    "runs": ("DELETE FROM runs", "DELETE FROM runs WHERE ts < ?"),
+    "calls": ("DELETE FROM calls", "DELETE FROM calls WHERE ts < ?"),
+}
+
+
 def _pct(sorted_vals: list[int], q: float) -> int | None:
     if not sorted_vals:
         return None
@@ -53,7 +59,7 @@ class Store:
                 try:
                     for stmt in filter(str.strip, script.split(";")):
                         self._db.execute(stmt)
-                    self._db.execute(f"PRAGMA user_version = {i}")
+                    self._db.execute("PRAGMA user_version = %d" % int(i))  # PRAGMA cannot take parameters; i is our own counter
                     self._db.execute("COMMIT")
                 except Exception:
                     self._db.execute("ROLLBACK")
@@ -86,11 +92,11 @@ class Store:
         """Delete rows older than a timestamp (or everything). Returns deleted counts."""
         with self._lock:
             out = {}
-            for table in ("runs", "calls"):
+            for table, (delete_all, delete_old) in PURGE_SQL.items():
                 if older_than_ts is None:
-                    out[table] = self._db.execute(f"DELETE FROM {table}").rowcount
+                    out[table] = self._db.execute(delete_all).rowcount
                 else:
-                    out[table] = self._db.execute(f"DELETE FROM {table} WHERE ts < ?", (older_than_ts,)).rowcount
+                    out[table] = self._db.execute(delete_old, (older_than_ts,)).rowcount
             return out
 
     # -- reads ---------------------------------------------------------------

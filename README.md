@@ -1,7 +1,7 @@
 # Multi-LLM Intelligence Engine (MIE)
 
 Personal, self-hosted tool that sends prompts to several free-tier LLM providers and compares their answers.
-**Status: Phase 4 in progress (persistence, quotas, metrics done; security hardening, caching, streaming pending).** Single-user. **Python standard library only: no pip install, no Docker, no Node.js.**
+**Status: Phase 4 in progress (persistence, quotas, metrics, security hardening done; caching, streaming, deployment docs pending).** Single-user. **Python standard library only: no pip install, no Docker, no Node.js.**
 
 > **Disclaimer:** Public code, provided as-is. If you run it, you alone are responsible for your API keys,
 > each provider's terms of service and quotas, and any data you send. Many free tiers may use prompts for
@@ -39,7 +39,7 @@ Find valid model ids for your key: `GET /api/providers/<name>/models`. A provide
   why providers were excluded.
 - Per-provider health: circuit breaker, `Retry-After` cooldowns, local RPM guard, one bounded retry.
 - Web UI at `/`: side-by-side responses, final answer, contradictions, uncertainties, routing details.
-- Persistence, daily quotas and a metrics dashboard (see below). Not implemented yet: login/rate limiting for the API, caching, streaming, sensitive-data filter.
+- Persistence, daily quotas and a metrics dashboard (see below). Not implemented yet: caching, streaming.
 
 ### How consensus avoids the obvious traps
 - Agreement is **not** correctness: the reported agreement is lexical overlap, labelled as a diagnostic only.
@@ -99,11 +99,38 @@ results: treat differences of a few points as noise.
 
 If `APP_TOKEN` is set, send `Authorization: Bearer <token>`.
 
-## Security notes
-- Keys live only in the server process; never sent to the browser, logs or error messages.
-- Binds to localhost by default and refuses a non-local `HOST` without `APP_TOKEN`.
-- Redirects from providers are refused so credentials cannot be forwarded elsewhere.
-- Prompts and responses are never logged; only the request path, provider name and error kind.
+## Security
+Threat model: a personal tool that holds your provider keys and spends your free quotas. The main risks are other
+people or web pages reaching the port, secrets typed into prompts, and hostile text coming back from models.
+
+- **Network exposure:** binds to `127.0.0.1` by default. A non-local `HOST` is refused unless `APP_TOKEN` (at least
+  16 characters) and `MIE_ALLOWED_HOSTS` are set. Run it behind your own TLS reverse proxy if you expose it; the server
+  itself speaks plain HTTP.
+- **Bearer token:** `APP_TOKEN`, compared in constant time. After 5 bad attempts within 5 minutes a client is locked
+  out for 5 minutes, even with the right token.
+- **Browser attacks:** requests whose `Host` is not on the allowlist are refused (DNS rebinding), and state-changing
+  requests carrying a foreign `Origin` are refused (a malicious web page cannot POST to your localhost server). No CORS
+  headers are sent. The UI is served with a strict CSP (`default-src 'none'`, scripts and styles only from the
+  server itself, no inline code), `X-Frame-Options: DENY` and `nosniff`.
+- **Rate limits:** per client address, `MIE_RATE_LIMIT` (all API) and `MIE_CHAT_RATE_LIMIT` (chat), with a small burst so
+  a leaked token cannot drain your quotas quickly; `MIE_MAX_CONCURRENT` caps simultaneous chats (503 when full).
+- **Sensitive-data filter:** before anything is sent to a provider, every prompt, system prompt and history message is
+  scanned for API keys (including the ones configured in your `.env`), private keys, JWTs, `password = ...`
+  assignments and Luhn-valid card numbers. `SENSITIVE_FILTER=block` (default) rejects the request with the kinds and
+  locations found (never the values); `mask` replaces them with `[REDACTED:kind]`; `off` disables it; a single request
+  can opt out with `"allow_sensitive": true`. It is a safety net with pattern limits, not a guarantee: it will not catch
+  personal data like names or addresses.
+- **Keys and logs:** keys exist only in the server process, never in responses, errors, `repr` or logs. Logs hold the
+  request path, provider names, error kinds and request ids, never prompts, answers, query strings or findings.
+  Startup warns when `.env` is readable by other users or no token is set.
+- **Untrusted model output:** provider counters are coerced to integers, model text is HTML-escaped in the UI, and
+  model answers are wrapped as data before being shown to other models. Redirects from providers are refused.
+- **Robustness:** 1 MB body cap, idle-socket timeout, restricted file serving (a fixed allowlist, so no path
+  traversal), generic 500 errors, hostile JSON handled without crashing. `tests/test_security.py` attacks a live
+  server with all of these.
+- **Review:** the installed `security-pen-testing` scanner and `senior-security` secret scanner were run over the code.
+  Its SQL-injection hits were false positives (fixed constants and an int counter; now constant statements) and its
+  XSS pattern led to the provider-counter fix above. It is a pattern scanner, not a penetration test.
 - Do not pool several accounts to evade free-tier limits; that usually violates provider terms.
 
 ## Known limits of the stdlib design

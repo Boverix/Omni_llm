@@ -16,4 +16,8 @@
 - Persistence stores metadata only unless `STORE_CONTENT=1`; gating lives in `Store.add_run`. Never write prompt/answer text
   into `meta`, logs or metrics; `tests/test_persistence.py` scans the whole DB for a sentinel to enforce this.
 - Every provider attempt must go through `calls._call` so quota/telemetry observers see it.
-- Roadmap: Phases 1-3 done; Phase 4 items 1-3 done (sqlite, quotas, metrics); remaining: security hardening, cache, streaming, deployment docs.
+- Every HTTP route passes through `Handler._gate` (host, origin, rate limit, auth lockout); new routes must too. Static files are
+  a fixed whitelist. The UI must stay free of inline scripts/styles (CSP) and escape every interpolated value with `esc()`.
+- Treat everything coming back from a provider (text, counters, finish reasons, errors) as hostile; validate types at the adapter.
+- Scan outgoing text with `Security.check_request` before any provider call; never put findings' values in logs or responses.
+- Roadmap: Phases 1-3 done; Phase 4: sqlite, quotas, metrics, security done; remaining: cache, streaming, deployment docs.
