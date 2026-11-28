@@ -29,6 +29,16 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(req["headers"]["Authorization"], "Bearer secret-key")
         self.assertEqual(json.loads(req["body"])["model"], "m1")
 
+    async def test_hostile_usage_and_finish_reason_are_sanitized(self):
+        self.up.json(200, {"choices": [{"message": {"content": "hi"}, "finish_reason": "<img src=x onerror=alert(1)>" * 5}],
+                           "usage": {"prompt_tokens": "<script>", "completion_tokens": True, "total_tokens": -5}})
+        r = await self.call()
+        self.assertEqual(r.usage, {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None})
+        self.assertLessEqual(len(r.finish_reason), 40)
+        self.up.json(200, {"choices": [{"message": {"content": "hi"}, "finish_reason": 7}], "usage": "nope"})
+        r = await self.call()
+        self.assertEqual((r.usage["total_tokens"], r.finish_reason), (None, None))
+
     async def test_error_mapping(self):
         for status, kind in [(401, "auth"), (403, "auth"), (429, "rate_limit"), (400, "bad_request"),
                              (404, "bad_request"), (500, "server"), (503, "server")]:

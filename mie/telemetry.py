@@ -1,0 +1,97 @@
+"""Glue: records every provider attempt and every run, enforces retention, renders metrics.
+
+Privacy: without `store_content`, nothing the user typed or any model produced is persisted - only
+timings, provider names, error kinds, token counts and workflow outcome flags.
+"""
+from __future__ import annotations
+
+import time
+
+from mie.calls import CallEvent, add_observer
+from mie.providers.base import Provider
+from mie.quota import UsageTracker
+from mie.schemas import ChatRequest, ChatResponse
+from mie.store import Store
+
+PURGE_EVERY_S = 6 * 3600
+
+
+def summarize(resp: ChatResponse) -> dict:
+    """Content-free outcome summary of a response (safe to persist without content storage)."""
+    meta: dict = {}
+    if resp.routing:
+        prof = resp.routing.get("profile", {})
+        meta["task_kinds"], meta["complexity"] = prof.get("kinds"), prof.get("complexity")
+    w, c = resp.workflow, resp.consensus
+    if w:
+        meta.update(workflow=w.get("name"), revised=bool(w.get("revised")), converged=bool(w.get("converged")),
+                    rounds_run=w.get("rounds_run"), warnings=len(w.get("warnings", [])),
+                    tool_mismatches=sum(1 for t in w.get("tool_checks", []) if t.get("match") is False))
+    if c:
+        meta.update(consensus_method=c.get("method"), judge_is_participant=c.get("judge_is_participant"))
+    return meta
+
+
+class Telemetry:
+    def __init__(self, store: Store, retention_days: int | None = None, tracker: UsageTracker | None = None):
+        self.store, self.retention_days = store, retention_days
+        self.tracker = tracker or UsageTracker()
+        self.tracker.seed(store)
+        self._last_purge = 0.0
+        self._detach = None
+        self.maybe_purge()
+
+    def attach(self, providers: dict[str, Provider]) -> None:
+        """Hook quota probes into each provider and start observing calls. Idempotent."""
+        for name, p in providers.items():
+            p.health.usage_probe = lambda n=name: self.tracker.usage(n)
+        if self._detach is None:
+            self._detach = add_observer(self.on_call)
+
+    def detach(self) -> None:
+        if self._detach:
+            self._detach()
+            self._detach = None
+
+    def on_call(self, ev: CallEvent) -> None:
+        self.tracker.record(ev.provider, (ev.usage or {}).get("total_tokens"), ev.ts)
+        self.store.add_call(ev)
+
+    def record_run(self, req: ChatRequest, resp: ChatResponse, request_id: str, latency_ms: int) -> None:
+        question = "\n".join(f"[{m.role}] {m.content}" for m in req.to_messages())
+        self.store.add_run(request_id=request_id, mode=resp.mode, requested_mode=resp.requested_mode or req.mode,
+                           ok=resp.answer is not None or bool(resp.results and any(r.ok for r in resp.results)),
+                           calls=resp.calls, latency_ms=latency_ms, privacy=req.privacy, meta=summarize(resp),
+                           prompt=question, answer=resp.answer, report=resp.to_dict())
+        self.maybe_purge()
+
+    def maybe_purge(self) -> None:
+        if not self.retention_days or time.time() - self._last_purge < PURGE_EVERY_S:
+            return
+        self._last_purge = time.time()
+        self.store.purge(time.time() - self.retention_days * 86400)
+
+    def metrics(self, hours: float = 24) -> dict:
+        m = self.store.metrics(time.time() - hours * 3600)
+        for p in m["providers"]:
+            p["usage_today"] = self.tracker.usage(p["provider"])
+        m["window_hours"] = hours
+        m["content_stored"] = self.store.store_content
+        return m
+
+    @staticmethod
+    def prometheus(m: dict) -> str:
+        def esc(v) -> str:
+            return str(v).replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+        lines = ["# TYPE mie_provider_calls_total counter", "# TYPE mie_provider_success_ratio gauge",
+                 "# TYPE mie_provider_latency_ms gauge", "# TYPE mie_provider_errors_total counter",
+                 "# TYPE mie_runs_total counter"]
+        for p in m["providers"]:
+            lab = f'provider="{esc(p["provider"])}"'
+            lines += [f"mie_provider_calls_total{{{lab}}} {p['calls']}", f"mie_provider_success_ratio{{{lab}}} {p['success_rate']}"]
+            for q, k in (("0.5", "p50_ms"), ("0.95", "p95_ms")):
+                if p[k] is not None:
+                    lines.append(f'mie_provider_latency_ms{{{lab},quantile="{q}"}} {p[k]}')
+            lines += [f'mie_provider_errors_total{{{lab},kind="{esc(k)}"}} {n}' for k, n in sorted(p["errors"].items())]
+        lines += [f'mie_runs_total{{mode="{esc(x["mode"])}"}} {x["runs"]}' for x in m["modes"]]
+        return "\n".join(lines) + "\n"
