@@ -4,7 +4,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-MODES = ("single", "multi")
+MODES = ("single", "multi", "consensus", "auto")
+PRIVACY = ("any", "no-training")
 ROLES = ("system", "user", "assistant")
 
 
@@ -30,6 +31,8 @@ class ChatRequest:
     providers: list[str] | None = None
     temperature: float = 0.7
     max_tokens: int = 1024
+    privacy: str = "any"
+    max_providers: int | None = None
 
     @classmethod
     def from_json(cls, data: Any) -> "ChatRequest":
@@ -79,7 +82,17 @@ class ChatRequest:
         if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or not 1 <= max_tokens <= 16_384:
             raise ValidationError("'max_tokens' must be an integer between 1 and 16384")
 
-        return cls(prompt, messages, system, mode, providers, float(temperature), max_tokens)
+        privacy = data.get("privacy", "any")
+        if privacy not in PRIVACY:
+            raise ValidationError(f"'privacy' must be one of {PRIVACY}")
+        max_providers = data.get("max_providers")
+        if max_providers is not None and (
+            isinstance(max_providers, bool) or not isinstance(max_providers, int) or not 1 <= max_providers <= 6
+        ):
+            raise ValidationError("'max_providers' must be an integer between 1 and 6")
+
+        return cls(prompt, messages, system, mode, providers, float(temperature), max_tokens,
+                   privacy, max_providers)
 
     def to_messages(self) -> list[Message]:
         out: list[Message] = []
@@ -112,6 +125,10 @@ class ChatResponse:
     results: list[ProviderResult]
     attempted: list[str]
     skipped: dict[str, str] = field(default_factory=dict)
+    requested_mode: str = ""
+    routing: dict | None = None
+    consensus: dict | None = None
+    calls: int = 0  # provider calls made, judge included
 
     def to_dict(self) -> dict:
         return asdict(self)

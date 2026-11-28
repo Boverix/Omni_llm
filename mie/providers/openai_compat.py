@@ -75,6 +75,7 @@ class OpenAICompatProvider(Provider):
     def __init__(
         self, name: str, base_url: str, api_key: str, model: str, *,
         privacy: str = "unknown", rpm_limit: int | None = None,
+        tags: frozenset = frozenset(), context_tokens: int | None = None,
         health: ProviderHealth | None = None, transport=_urllib_transport,
     ):
         self.name = name
@@ -82,6 +83,8 @@ class OpenAICompatProvider(Provider):
         self._api_key = api_key  # never logged or serialized
         self.model = model
         self.privacy = privacy
+        self.tags = frozenset(tags)
+        self.context_tokens = context_tokens
         self.health = health or ProviderHealth(rpm_limit=rpm_limit)
         self._transport = transport
 

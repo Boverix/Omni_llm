@@ -8,4 +8,6 @@
 - Retries bounded (1) and only for transient errors; 429/auth trigger cooldown, not retry.
 - Tests: `python -m unittest discover -s tests -t .` - all HTTP goes to a local fake server (`tests/helpers.py`).
 - Single-user personal tool; no multi-tenant auth. Persistence, when needed: `sqlite3`.
-- Roadmap: Phase 2 routing + consensus (build an evaluation set first), Phase 3 agents/debate, Phase 4 hardening.
+- Skill: `.claude/skills/analista-programmatore-mie` describes the workflow for changes here.
+- Consensus claims must be backed by `python -m mie.evaluate` results; agreement is never reported as correctness.
+- Roadmap: Phase 1-2 done; Phase 3 agents/debate (bounded workflows), Phase 4 sqlite persistence, metrics, hardening.

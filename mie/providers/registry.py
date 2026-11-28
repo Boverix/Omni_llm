@@ -53,6 +53,8 @@ def build_providers(env: dict[str, str] | None = None) -> dict[str, Provider]:
             name, base, key, model,
             privacy=env.get(f"{name.upper()}_PRIVACY", preset.privacy),
             rpm_limit=int(rpm) if rpm.isdigit() else None,
+            tags=frozenset(t.strip().lower() for t in env.get(f"{name.upper()}_TAGS", "").split(",") if t.strip()),
+            context_tokens=int(ctx) if (ctx := env.get(f"{name.upper()}_CONTEXT", "").strip()).isdigit() else None,
         )
     return out
 

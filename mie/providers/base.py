@@ -108,6 +108,8 @@ class Provider(ABC):
     model: str
     privacy: str  # "no-training" | "may-train" | "unknown" - used by routing in Phase 2
     health: ProviderHealth
+    tags: frozenset = frozenset()  # e.g. code, reasoning, research, fast, strong, judge
+    context_tokens: int | None = None
 
     @abstractmethod
     async def complete(
