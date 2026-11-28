@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import random
+import time
+from dataclasses import dataclass, field
+from typing import Callable
 
 from mie import consensus as cons
 from mie.providers.base import Provider, ProviderError
@@ -11,6 +15,40 @@ from mie.schemas import ChatRequest, ProviderResult
 
 log = logging.getLogger("mie.calls")
 RETRYABLE = {"timeout", "network", "server"}
+
+
+REQUEST_ID: contextvars.ContextVar[str] = contextvars.ContextVar("mie_request_id", default="")
+
+
+@dataclass
+class CallEvent:
+    """One attempt against one provider (success or failure, retries counted separately)."""
+    provider: str
+    model: str
+    ok: bool
+    latency_ms: int
+    error_kind: str | None = None
+    usage: dict = field(default_factory=dict)
+    ts: float = field(default_factory=time.time)
+    request_id: str = ""
+
+
+_observers: list[Callable[[CallEvent], None]] = []
+
+
+def add_observer(fn: Callable[[CallEvent], None]) -> Callable[[], None]:
+    """Register a call observer; returns a function that unregisters it."""
+    _observers.append(fn)
+    return lambda: _observers.remove(fn) if fn in _observers else None
+
+
+def _emit(ev: CallEvent) -> None:
+    ev.request_id = REQUEST_ID.get()
+    for fn in list(_observers):
+        try:
+            fn(ev)
+        except Exception:  # an observer must never break a request
+            log.exception("call observer failed")
 
 
 class Budget:
@@ -45,13 +83,16 @@ async def _call(
                 break
             return ProviderResult(p.name, p.model, False, error="call budget exhausted", error_kind="budget")
         p.health.record_attempt()
+        start = time.monotonic()
         try:
             res = await p.complete(messages, temperature=req.temperature, max_tokens=req.max_tokens, timeout=timeout)
             p.health.record_success(res.latency_ms)
+            _emit(CallEvent(p.name, p.model, True, res.latency_ms, usage=dict(res.usage or {})))
             return res
         except ProviderError as e:
             last = e
             p.health.record_failure(e)
+            _emit(CallEvent(p.name, p.model, False, int((time.monotonic() - start) * 1000), error_kind=e.kind))
             log.warning("provider=%s attempt=%d kind=%s", p.name, attempt + 1, e.kind)
             if e.kind not in RETRYABLE or p.health.unavailable_reason():
                 break

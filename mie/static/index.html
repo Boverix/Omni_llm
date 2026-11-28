@@ -17,7 +17,7 @@ pre{white-space:pre-wrap;word-wrap:break-word;margin:.5rem 0 0;font:inherit}
 .pill{display:inline-block;padding:.1rem .5rem;border-radius:99px;font-size:.75rem;border:1px solid #8886;margin-right:.3rem}
 .ok{color:#16a34a}.bad{color:#dc2626}.warn{color:#d97706}
 .final{border:2px solid #2563eb;margin:.8rem 0}
-ul{margin:.3rem 0;padding-left:1.2rem}details{margin-top:.5rem}
+ul{margin:.3rem 0;padding-left:1.2rem}table{border-collapse:collapse;width:100%;margin:.6rem 0;font-size:.85rem}th,td{border:1px solid #8886;padding:.25rem .5rem;text-align:left}details{margin-top:.5rem}
 </style></head><body>
 <h1>Multi-LLM Intelligence Engine</h1>
 <div id="providers" class="row"></div>
@@ -30,6 +30,10 @@ ul{margin:.3rem 0;padding-left:1.2rem}details{margin-top:.5rem}
 </div>
 <div id="final"></div>
 <div id="out" class="grid"></div>
+<hr>
+<details id="dash"><summary><b>Dashboard</b> <span class=meta>usage, success rate, latency</span></summary>
+<div class="row"><select id="hours"><option value="1">last hour</option><option value="24" selected>last 24 h</option><option value="168">last 7 days</option></select><button id="refresh">Refresh</button><button id="purge" style="background:#dc2626">Delete history…</button><span id="dstatus" class="meta"></span></div>
+<div id="dashbody"></div></details>
 <script>
 const $=id=>document.getElementById(id);
 const hdr=()=>({"Content-Type":"application/json",...($("token").value?{Authorization:"Bearer "+$("token").value}:{})});
@@ -89,5 +93,23 @@ function renderFinal(d){
   if(r)h+=`<details><summary class=meta>Routing: ${esc(r.profile.kinds.join("+"))}, ${esc(r.profile.complexity)} complexity, ~${r.profile.est_tokens} tokens</summary>${li(r.ranking.map(x=>x.provider+" score "+x.score+" ("+x.reasons.join(", ")+")").concat(Object.entries(r.excluded).map(([k,v])=>"excluded "+k+": "+v)))}</details>`;
   $("final").innerHTML=h;
 }
+async function loadDash(){
+  const r=await fetch("/api/metrics?hours="+$("hours").value,{headers:hdr()});
+  if(!r.ok){$("dashbody").textContent="Metrics unavailable ("+r.status+")";return}
+  const m=await r.json(),pr=await (await fetch("/api/providers",{headers:hdr()})).json(),caps={};pr.forEach(p=>caps[p.name]=p);
+  const row=a=>"<tr>"+a.map(x=>"<td>"+esc(String(x??"-"))+"</td>").join("")+"</tr>";
+  const cap=(u,l)=>l?u+" / "+l:String(u);
+  let h=`<div class=meta>${m.totals.runs} runs, ${m.totals.calls} provider calls · prompts/answers ${m.content_stored?"<b>stored</b>":"not stored (metadata only)"}</div>`;
+  h+="<table><tr><th>Provider<th>Calls<th>Success<th>p50 ms<th>p95 ms<th>Tokens<th>Today (calls)<th>Today (tokens)<th>Errors<th>Status</tr>"+m.providers.map(p=>{const c=caps[p.provider]||{};return row([p.provider,p.calls,(p.success_rate*100).toFixed(0)+"%",p.p50_ms,p.p95_ms,p.tokens,cap(p.usage_today.calls_today,c.rpd_limit),cap(p.usage_today.tokens_today,c.tpd_limit),Object.entries(p.errors).map(([k,v])=>k+":"+v).join(" "),c.available===false?"unavailable: "+(c.unavailable_reason||""):"ok"])}).join("")+"</table>";
+  h+="<table><tr><th>Mode<th>Requested<th>Runs<th>Answered<th>Avg calls<th>Avg ms</tr>"+m.modes.map(x=>row([x.mode,x.requested_mode,x.runs,x.answered,x.avg_calls,x.avg_latency_ms])).join("")+"</table>";
+  const f=m.features;h+=`<div class=meta>Workflows: ${f.workflow_runs} runs, ${f.revised} revised, ${f.tool_mismatches} arithmetic mismatches caught · debates: ${f.debate_runs} (${f.converged} converged) · judged: ${f.judged}, heuristic fallbacks: ${f.heuristic_fallbacks}, judge was also a participant: ${f.judge_participant}</div>`;
+  $("dashbody").innerHTML=h;
+}
+$("refresh").onclick=loadDash;$("hours").onchange=loadDash;$("dash").addEventListener("toggle",e=>{if(e.target.open)loadDash()});
+$("purge").onclick=async()=>{
+  if(!confirm("Permanently delete ALL stored run history and usage counters? This cannot be undone."))return;
+  const r=await fetch("/api/purge",{method:"POST",headers:hdr(),body:JSON.stringify({all:true})});
+  $("dstatus").textContent=r.ok?"History deleted.":"Failed ("+r.status+")";loadDash();
+};
 loadProviders();
 </script></body></html>

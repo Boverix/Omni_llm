@@ -1,7 +1,7 @@
 # Multi-LLM Intelligence Engine (MIE)
 
 Personal, self-hosted tool that sends prompts to several free-tier LLM providers and compares their answers.
-**Status: Phase 3 (agents, debate, verification).** Single-user. **Python standard library only: no pip install, no Docker, no Node.js.**
+**Status: Phase 4 in progress (persistence, quotas, metrics done; security hardening, caching, streaming pending).** Single-user. **Python standard library only: no pip install, no Docker, no Node.js.**
 
 > **Disclaimer:** Public code, provided as-is. If you run it, you alone are responsible for your API keys,
 > each provider's terms of service and quotas, and any data you send. Many free tiers may use prompts for
@@ -39,7 +39,7 @@ Find valid model ids for your key: `GET /api/providers/<name>/models`. A provide
   why providers were excluded.
 - Per-provider health: circuit breaker, `Retry-After` cooldowns, local RPM guard, one bounded retry.
 - Web UI at `/`: side-by-side responses, final answer, contradictions, uncertainties, routing details.
-- Not implemented yet: persistence, metrics, deployment hardening (Phase 4).
+- Persistence, daily quotas and a metrics dashboard (see below). Not implemented yet: login/rate limiting for the API, caching, streaming, sensitive-data filter.
 
 ### How consensus avoids the obvious traps
 - Agreement is **not** correctness: the reported agreement is lexical overlap, labelled as a diagnostic only.
@@ -66,6 +66,23 @@ count). No agent chooses what runs next, and nothing executes model-generated co
   sources. Review is model-based apart from the arithmetic checks, so "no issues found" is not proof, and a debate
   between models with shared training data can reinforce a shared error. Both caveats are included in every response.
 
+## Persistence, quotas and metrics (Phase 4)
+Everything uses `sqlite3` from the standard library (`MIE_DB`, default `mie.db`, created with mode `0600`).
+- **Privacy by default:** only metadata is stored (timings, provider names, error kinds, token counts, workflow
+  outcome flags). Prompts, answers and full reports are stored **only** with `STORE_CONTENT=1`. Delete history any
+  time from the dashboard or `POST /api/purge`, or set `MIE_RETENTION_DAYS`.
+- **Quota tracking:** every provider attempt (failures and retries included, since providers usually count them) is
+  recorded and survives restarts. Set `<NAME>_RPD` / `<NAME>_TPD` to your free-tier daily limits: a provider that
+  reaches its cap is skipped, and the router deprioritises providers above 90% of the cap. Windows are UTC
+  days/months, an approximation - some providers reset at other times. Caps are your own configuration; this
+  project does not know any provider's real limits.
+- **Metrics:** `GET /api/metrics?hours=24` (per-provider calls, success rate, p50/p95 latency, error kinds, tokens;
+  per-mode runs and average calls; workflow revision/convergence/arithmetic-mismatch counts) and
+  `?format=prometheus` for scraping. The web UI has a dashboard section.
+- **Runs:** `GET /api/runs` and `GET /api/runs/{id}`; every chat response carries a `request_id` (also in the
+  `X-Request-Id` header and the server log, which contains no prompt or answer text).
+- Not done: learning limits from `x-ratelimit-*` headers (provider formats are unverified), conversation threading.
+
 ## Evaluate before trusting it
 `python -m mie.evaluate --limit 20 --modes consensus,auto,verify,debate` runs 52 objectively checkable questions
 (`eval/questions.jsonl`) through every configured provider alone and through each mode, then prints accuracy,
@@ -74,7 +91,8 @@ It uses real quota (it prints an estimate and asks first). Small models and a sm
 results: treat differences of a few points as noise.
 
 ## API
-- `GET /api/health`, `GET /api/providers` (status; never includes keys), `GET /api/providers/{name}/models`
+- `GET /api/health`, `GET /api/providers` (status and usage; never includes keys), `GET /api/providers/{name}/models`
+- `GET /api/metrics`, `GET /api/runs`, `GET /api/runs/{id}`, `POST /api/purge` `{"all": true}` or `{"older_than_days": N}`
 - `POST /api/chat` with `{prompt | messages, system?, mode: "single"|"multi"|"consensus"|"auto"|"verify"|"agents"|"debate",
   providers?, privacy?: "any"|"no-training", max_providers?, rounds? (1-3), max_calls? (2-20), temperature?, max_tokens?}`.
   Response: `answer`, `results[]`, `routing`, `consensus` and `workflow` (stages, budget, warnings; when applicable), `calls`, `skipped`.

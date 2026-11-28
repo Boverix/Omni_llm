@@ -5,3 +5,7 @@ __pycache__/
 .venv/
 node_modules/
 .remember/
+*.db
+*.db-wal
+*.db-shm
+eval-report.json

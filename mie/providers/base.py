@@ -34,6 +34,9 @@ class ProviderHealth:
     Thread-safe (the HTTP server is threaded). `clock` is injectable so tests do not sleep.
     """
     rpm_limit: int | None = None
+    rpd_limit: int | None = None   # requests per UTC day (persisted usage)
+    tpd_limit: int | None = None   # tokens per UTC day
+    usage_probe: Callable[[], dict] | None = None  # returns {calls_today, tokens_today, ...}
     failure_threshold: int = 3
     open_seconds: float = 60.0
     clock: Callable[[], float] = time.monotonic
@@ -60,6 +63,12 @@ class ProviderHealth:
             self._prune()
             if len(self._calls) >= self.rpm_limit:
                 return f"local RPM limit ({self.rpm_limit}) reached"
+        if self.usage_probe and (self.rpd_limit or self.tpd_limit):
+            u = self.usage_probe()
+            if self.rpd_limit and u["calls_today"] >= self.rpd_limit:
+                return f"daily request cap ({self.rpd_limit}) reached"
+            if self.tpd_limit and u["tokens_today"] >= self.tpd_limit:
+                return f"daily token cap ({self.tpd_limit}) reached"
         return None
 
     @_locked
@@ -95,6 +104,9 @@ class ProviderHealth:
             "unavailable_reason": reason,
             "calls_last_minute": len(self._calls),
             "rpm_limit": self.rpm_limit,
+            "rpd_limit": self.rpd_limit,
+            "tpd_limit": self.tpd_limit,
+            "usage": self.usage_probe() if self.usage_probe else None,
             "total_calls": self.total_calls,
             "total_errors": self.total_errors,
             "last_error": self.last_error,

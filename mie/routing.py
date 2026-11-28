@@ -101,6 +101,14 @@ def rank(profile: Profile, providers: dict[str, Provider], req: ChatRequest) -> 
             headroom = max(0.0, 1 - used / p.health.rpm_limit)
             score += 0.5 * headroom
             why_list.append(f"+{0.5 * headroom:.2f} quota headroom")
+        u = p.health.usage_probe() if p.health.usage_probe else None
+        if u and p.health.rpd_limit:
+            frac = u["calls_today"] / p.health.rpd_limit
+            score += 0.5 * max(0.0, 1 - frac)
+            why_list.append(f"+{0.5 * max(0.0, 1 - frac):.2f} daily headroom ({u['calls_today']}/{p.health.rpd_limit})")
+            if frac >= 0.9:
+                score -= 1.0
+                why_list.append("-1 near daily cap")
         routing.scores[p.name] = score
         routing.reasons[p.name] = why_list
         routing.ranked.append(p)

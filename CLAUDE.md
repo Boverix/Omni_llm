@@ -13,4 +13,7 @@
 - Workflows (`mie/workflows.py`) are fixed graphs under `Budget`; never let a model choose the next step or run model-generated code.
   Model output is untrusted: wrap it in delimiters (`agents.wrap`) before passing it to another model.
 - Tools (`mie/tools.py`) must never raise anything but `ToolError`; add a regression test for each pathological input found.
-- Roadmap: Phases 1-3 done; Phase 4 sqlite persistence, metrics, hardening.
+- Persistence stores metadata only unless `STORE_CONTENT=1`; gating lives in `Store.add_run`. Never write prompt/answer text
+  into `meta`, logs or metrics; `tests/test_persistence.py` scans the whole DB for a sentinel to enforce this.
+- Every provider attempt must go through `calls._call` so quota/telemetry observers see it.
+- Roadmap: Phases 1-3 done; Phase 4 items 1-3 done (sqlite, quotas, metrics); remaining: security hardening, cache, streaming, deployment docs.

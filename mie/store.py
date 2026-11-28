@@ -1,0 +1,175 @@
+"""SQLite persistence (stdlib sqlite3). Metadata only unless content storage is enabled."""
+from __future__ import annotations
+
+import json
+import math
+import os
+import sqlite3
+import threading
+import time
+
+MIGRATIONS = [
+    # v1
+    """
+    CREATE TABLE runs(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, ts REAL NOT NULL, mode TEXT, requested_mode TEXT,
+        ok INTEGER, calls INTEGER, latency_ms INTEGER, privacy TEXT, meta TEXT,
+        prompt TEXT, answer TEXT, report TEXT);
+    CREATE INDEX runs_ts ON runs(ts);
+    CREATE TABLE calls(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, ts REAL NOT NULL, provider TEXT NOT NULL, model TEXT,
+        ok INTEGER, error_kind TEXT, latency_ms INTEGER,
+        prompt_tokens INTEGER, completion_tokens INTEGER, total_tokens INTEGER);
+    CREATE INDEX calls_ts ON calls(ts);
+    CREATE INDEX calls_provider_ts ON calls(provider, ts);
+    """,
+]
+
+
+def _pct(sorted_vals: list[int], q: float) -> int | None:
+    if not sorted_vals:
+        return None
+    return sorted_vals[min(len(sorted_vals) - 1, max(0, math.ceil(q * len(sorted_vals)) - 1))]  # nearest rank
+
+
+class Store:
+    def __init__(self, path: str = ":memory:", store_content: bool = False):
+        self.path, self.store_content = path, store_content
+        existed = path != ":memory:" and os.path.exists(path)
+        self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)  # autocommit; we use explicit tx
+        self._lock = threading.RLock()
+        if path != ":memory:":
+            if not existed:
+                os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))  # private file: it may hold prompts
+            os.chmod(path, 0o600)
+            self._db.execute("PRAGMA journal_mode=WAL")
+        self._migrate()
+
+    def _migrate(self) -> None:
+        with self._lock:
+            version = self._db.execute("PRAGMA user_version").fetchone()[0]
+            for i, script in enumerate(MIGRATIONS[version:], start=version + 1):
+                self._db.execute("BEGIN")
+                try:
+                    for stmt in filter(str.strip, script.split(";")):
+                        self._db.execute(stmt)
+                    self._db.execute(f"PRAGMA user_version = {i}")
+                    self._db.execute("COMMIT")
+                except Exception:
+                    self._db.execute("ROLLBACK")
+                    raise
+
+    # -- writes --------------------------------------------------------------
+    def add_call(self, ev) -> None:
+        u = ev.usage or {}
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO calls(request_id, ts, provider, model, ok, error_kind, latency_ms, prompt_tokens,"
+                " completion_tokens, total_tokens) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (ev.request_id, ev.ts, ev.provider, ev.model, int(ev.ok), ev.error_kind, ev.latency_ms,
+                 u.get("prompt_tokens"), u.get("completion_tokens"), u.get("total_tokens")))
+
+    def add_run(self, *, request_id: str, mode: str, requested_mode: str, ok: bool, calls: int, latency_ms: int,
+                privacy: str, meta: dict, prompt: str | None = None, answer: str | None = None,
+                report: dict | None = None, ts: float | None = None) -> int:
+        keep = self.store_content
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT INTO runs(request_id, ts, mode, requested_mode, ok, calls, latency_ms, privacy, meta,"
+                " prompt, answer, report) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (request_id, ts or time.time(), mode, requested_mode, int(ok), calls, latency_ms, privacy,
+                 json.dumps(meta), prompt if keep else None, answer if keep else None,
+                 json.dumps(report) if keep and report is not None else None))
+            return cur.lastrowid
+
+    def purge(self, older_than_ts: float | None = None) -> dict:
+        """Delete rows older than a timestamp (or everything). Returns deleted counts."""
+        with self._lock:
+            out = {}
+            for table in ("runs", "calls"):
+                if older_than_ts is None:
+                    out[table] = self._db.execute(f"DELETE FROM {table}").rowcount
+                else:
+                    out[table] = self._db.execute(f"DELETE FROM {table} WHERE ts < ?", (older_than_ts,)).rowcount
+            return out
+
+    # -- reads ---------------------------------------------------------------
+    def usage_since(self, ts: float) -> dict[str, dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT provider, COUNT(*), COALESCE(SUM(total_tokens), 0) FROM calls WHERE ts >= ? GROUP BY provider",
+                (ts,)).fetchall()
+        return {p: {"calls": c, "tokens": t} for p, c, t in rows}
+
+    def metrics(self, since_ts: float) -> dict:
+        with self._lock:
+            calls = self._db.execute(
+                "SELECT provider, ok, error_kind, latency_ms, COALESCE(total_tokens, 0) FROM calls WHERE ts >= ? LIMIT 200000",
+                (since_ts,)).fetchall()
+            runs = self._db.execute(
+                "SELECT mode, requested_mode, ok, calls, latency_ms, meta FROM runs WHERE ts >= ? LIMIT 200000",
+                (since_ts,)).fetchall()
+        providers: dict[str, dict] = {}
+        for prov, ok, kind, lat, tok in calls:
+            d = providers.setdefault(prov, {"provider": prov, "calls": 0, "ok": 0, "tokens": 0, "errors": {}, "_lat": []})
+            d["calls"] += 1
+            d["tokens"] += tok
+            if ok:
+                d["ok"] += 1
+                d["_lat"].append(lat or 0)
+            else:
+                d["errors"][kind or "unknown"] = d["errors"].get(kind or "unknown", 0) + 1
+        out_p = []
+        for d in sorted(providers.values(), key=lambda x: -x["calls"]):
+            lat = sorted(d.pop("_lat"))
+            d.update(success_rate=round(d["ok"] / d["calls"], 3), p50_ms=_pct(lat, 0.5), p95_ms=_pct(lat, 0.95),
+                     avg_ms=round(sum(lat) / len(lat)) if lat else None)
+            out_p.append(d)
+        modes: dict[tuple, dict] = {}
+        feat = {"revised": 0, "workflow_runs": 0, "converged": 0, "debate_runs": 0, "tool_mismatches": 0,
+                "judge_participant": 0, "judged": 0, "heuristic_fallbacks": 0}
+        for mode, req_mode, ok, n_calls, lat, meta in runs:
+            m = modes.setdefault((mode, req_mode), {"mode": mode, "requested_mode": req_mode, "runs": 0, "answered": 0,
+                                                    "calls": 0, "latency": 0})
+            m["runs"] += 1; m["answered"] += ok; m["calls"] += n_calls or 0; m["latency"] += lat or 0
+            meta = json.loads(meta or "{}")
+            if meta.get("workflow"):
+                feat["workflow_runs"] += 1
+                feat["revised"] += bool(meta.get("revised"))
+                feat["tool_mismatches"] += meta.get("tool_mismatches", 0)
+                if meta["workflow"] == "debate":
+                    feat["debate_runs"] += 1
+                    feat["converged"] += bool(meta.get("converged"))
+            if meta.get("consensus_method"):
+                feat["judged"] += meta["consensus_method"] == "judge"
+                feat["heuristic_fallbacks"] += meta["consensus_method"] == "heuristic"
+                feat["judge_participant"] += bool(meta.get("judge_is_participant"))
+        out_m = [{**{k: v for k, v in m.items() if k != "latency"}, "avg_calls": round(m["calls"] / m["runs"], 2),
+                  "avg_latency_ms": round(m["latency"] / m["runs"])} for m in sorted(modes.values(), key=lambda x: -x["runs"])]
+        return {"providers": out_p, "modes": out_m, "features": feat,
+                "totals": {"runs": len(runs), "calls": len(calls)}}
+
+    def runs(self, limit: int = 20, offset: int = 0) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id, request_id, ts, mode, requested_mode, ok, calls, latency_ms, privacy, meta, "
+                "prompt IS NOT NULL FROM runs ORDER BY id DESC LIMIT ? OFFSET ?", (limit, offset)).fetchall()
+        return [{"id": r[0], "request_id": r[1], "ts": r[2], "mode": r[3], "requested_mode": r[4], "ok": bool(r[5]),
+                 "calls": r[6], "latency_ms": r[7], "privacy": r[8], "meta": json.loads(r[9] or "{}"),
+                 "has_content": bool(r[10])} for r in rows]
+
+    def run(self, run_id: int) -> dict | None:
+        with self._lock:
+            r = self._db.execute("SELECT id, request_id, ts, mode, requested_mode, ok, calls, latency_ms, privacy, meta,"
+                                 " prompt, answer, report FROM runs WHERE id = ?", (run_id,)).fetchone()
+        if not r:
+            return None
+        d = {"id": r[0], "request_id": r[1], "ts": r[2], "mode": r[3], "requested_mode": r[4], "ok": bool(r[5]),
+             "calls": r[6], "latency_ms": r[7], "privacy": r[8], "meta": json.loads(r[9] or "{}")}
+        if r[10] is not None or r[11] is not None:
+            d.update(prompt=r[10], answer=r[11], report=json.loads(r[12]) if r[12] else None)
+        return d
+
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()

@@ -33,6 +33,11 @@ PRESETS: dict[str, Preset] = {p.name: p for p in [
 ]}
 
 
+def _int(env, key: str) -> int | None:
+    v = env.get(key, "").strip()
+    return int(v) if v.isdigit() and int(v) > 0 else None
+
+
 def build_providers(env: dict[str, str] | None = None) -> dict[str, Provider]:
     env = os.environ if env is None else env
     out: dict[str, Provider] = {}
@@ -53,6 +58,7 @@ def build_providers(env: dict[str, str] | None = None) -> dict[str, Provider]:
             name, base, key, model,
             privacy=env.get(f"{name.upper()}_PRIVACY", preset.privacy),
             rpm_limit=int(rpm) if rpm.isdigit() else None,
+            rpd_limit=_int(env, f"{name.upper()}_RPD"), tpd_limit=_int(env, f"{name.upper()}_TPD"),
             tags=frozenset(t.strip().lower() for t in env.get(f"{name.upper()}_TAGS", "").split(",") if t.strip()),
             context_tokens=int(ctx) if (ctx := env.get(f"{name.upper()}_CONTEXT", "").strip()).isdigit() else None,
         )
