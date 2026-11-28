@@ -4,15 +4,13 @@ The skills in this folder other than `analista-programmatore-mie` come from
 https://github.com/alirezarezvani/claude-skills (MIT, see `LICENSE-claude-skills`),
 bundle `engineering-skills` (`engineering-team/skills/`), commit d3cc4c6, plugin version 2.14.11.
 
-They were reviewed before install (no network exfiltration, no hooks, no auto-executed scripts; the only network code is
-`senior-backend/scripts/api_load_tester.py`, which requests a URL you give it). Most target web/cloud stacks and are not
-relevant to this stdlib-only Python project; delete any you do not want. To update, re-copy from the upstream repo.
-
-## Stdlib-only policy
-The project is stdlib-only, so skills whose scripts hard-require third-party packages were removed:
-`epic-design` (Pillow) and `senior-computer-vision` (torch, numpy, onnx). `senior-backend` and
-`senior-data-engineer` import PyYAML only optionally (with a fallback) and were kept. SKILL.md guidance in other
-skills may still mention Docker, Node or pip packages; it is advice for other projects, not a project dependency.
+Kept (relevant to an LLM orchestration backend): `ai-security`, `adversarial-reviewer`, `code-reviewer`,
+`red-green-proof`, `security-pen-testing`, `senior-architect`, `senior-prompt-engineer`, `senior-security`, `tdd-guide`.
+All were reviewed before install (no hooks, no auto-executed scripts, no exfiltration) and their scripts use only the
+Python standard library, or import PyYAML optionally with a fallback. The other 25 skills of the bundle (cloud,
+frontend, ML/CV, IoT, Stripe, MS365 ...) were removed as irrelevant or because they need third-party packages.
+Skill text may still mention Docker, Node or pip packages as advice for other projects; this project stays stdlib-only.
+To update or restore any of them, copy from the upstream repo.
 
 ## handoff
 `handoff` comes from https://github.com/mattpocock/skills (`skills/productivity/handoff`, MIT, see
