@@ -29,6 +29,9 @@
   text need a timing test (a JWT pattern was quadratic).
 - A new setting must be added to `docs/CONFIGURATION.md` (`tests/test_docs.py` fails otherwise) and `.env.example`.
 - Never let tests create `mie.db` in the repo: CLI tests set `MIE_DB=off` (see `tests/__init__.py`).
+- `evalgen` level 1 is frozen (pinned by hash in `tests/test_evalgen.py`): change difficulty only through new levels.
+- When a text replacement in a script "should have" applied, check it did (an unmatched `str.replace` is silent): twice a missing
+  `--repeat` check and `--explain` branch went unnoticed until a test exercised the CLI path.
 - Evaluation claims need the diagnostics (`judge decided N/M`) and the paired fixed/broke numbers, never accuracy alone.
 - Roadmap: Phases 1-4 complete. Ideas not done: token-by-token streaming (needs provider SSE in the adapter), provider-native
   JSON mode (unverified per provider), more non-arithmetic evaluation categories.

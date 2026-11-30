@@ -5,7 +5,7 @@ import logging
 import os
 import random
 
-from mie.calls import Budget, _call, _fan_out, judge_results, total_tokens
+from mie.calls import Budget, _call, _call_grow, _fan_out, judge_results, total_tokens
 from mie.providers.base import Provider
 from mie.routing import classify, rank
 from mie.schemas import ChatRequest, ChatResponse, ProviderResult
@@ -36,7 +36,7 @@ async def run_chat(
     if mode == "single":
         results: list[ProviderResult] = []
         for p in usable:  # ranked order = failover order
-            r = await _call(p, req, timeout, budget=counter)
+            r = await (_call_grow if req.grow else _call)(p, req, timeout, budget=counter)
             results.append(r)
             if r.ok:
                 break
@@ -46,7 +46,7 @@ async def run_chat(
 
     k = req.max_providers or (DEFAULT_CONSENSUS if mode == "consensus" else DEFAULT_MULTI)
     chosen, spare = usable[:k], usable[k:]
-    results = await _fan_out(chosen, req, timeout, counter)
+    results = await _fan_out(chosen, req, timeout, counter, req.grow)
     attempted = [p.name for p in chosen]
 
     if mode == "multi":
@@ -56,7 +56,7 @@ async def run_chat(
     missing = 2 - sum(r.ok for r in results)
     if missing > 0 and spare:
         extra = spare[:missing]
-        results += await _fan_out(extra, req, timeout, counter)
+        results += await _fan_out(extra, req, timeout, counter, req.grow)
         attempted += [p.name for p in extra]
         spare = spare[missing:]
     report, judge_attempts = await judge_results(  # candidates are already privacy/health filtered

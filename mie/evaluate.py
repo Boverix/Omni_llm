@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import math
 import os
 import random
@@ -51,19 +52,21 @@ def is_correct(text: str | None, expect: str) -> bool:
     return bool(re.search(expect, extract_answer(text), re.I))
 
 
-async def _run_one(cfg: dict, q: dict, providers: dict[str, Provider], max_tokens: int = 512) -> dict:
-    req = ChatRequest(prompt=q["question"] + INSTRUCTION, temperature=0.0, max_tokens=max_tokens, **cfg["request"])
+async def _run_one(cfg: dict, q: dict, providers: dict[str, Provider], max_tokens: int = 512, grow: bool = False) -> dict:
+    req = ChatRequest(prompt=q["question"] + INSTRUCTION, temperature=0.0, max_tokens=max_tokens, grow=grow, **cfg["request"])
     start = time.monotonic()
     resp = await run_chat(req, providers)
     c, w = resp.consensus or {}, resp.workflow or {}
     judge_calls = c.get("judge_attempts", [])
+    truncated = sum(r.error_kind == "truncated" for r in resp.results) + sum(j.get("error_kind") == "truncated" for j in judge_calls)
     return {"id": q["id"], "category": q["category"], "correct": is_correct(resp.answer, q["expect"]),
+            "question": q["question"][:300], "gold": q.get("gold"), "unanswered_truncated": resp.answer is None and truncated > 0,
             "answered": resp.answer is not None, "calls": resp.calls, "tokens": resp.tokens, "mode": resp.mode,
             "latency_s": round(time.monotonic() - start, 2), "answer": extract_answer(resp.answer)[:120],
             # what actually happened inside the mode, so a result can be interpreted:
             "method": c.get("method"), "judge": c.get("judge"), "judge_participant": c.get("judge_is_participant"),
             "revised": bool(w.get("revised")), "unreviewed": any("unreviewed" in x for x in w.get("warnings", [])),
-            "truncated": sum(r.error_kind == "truncated" for r in resp.results) + sum(j.get("error_kind") == "truncated" for j in judge_calls),
+            "truncated": truncated,
             "failed_calls": sum(not r.ok for r in resp.results) + sum(not j.get("ok") for j in judge_calls),
             "warnings": [x[:120] for x in (c.get("warnings", []) + w.get("warnings", []))][:5]}
 
@@ -91,7 +94,9 @@ def _diagnostics(rows: list[dict]) -> dict:
     n = len(rows)
     count = lambda key, value=True: sum(r.get(key) == value for r in rows)
     total = lambda key: sum(int(r.get(key) or 0) for r in rows)
-    return {"judged": count("method", "judge"), "heuristic_fallbacks": count("method", "heuristic"),
+    return {"unanswered": sum(not r.get("answered", True) for r in rows),
+            "unanswered_truncated": sum(bool(r.get("unanswered_truncated")) for r in rows),
+            "judged": count("method", "judge"), "heuristic_fallbacks": count("method", "heuristic"),
             "single_response": count("method", "single-response"), "no_responders": count("method", "none"),
             "judge_participant": sum(bool(r.get("judge_participant")) for r in rows),
             "unreviewed": sum(bool(r.get("unreviewed")) for r in rows), "revised": sum(bool(r.get("revised")) for r in rows),
@@ -100,7 +105,7 @@ def _diagnostics(rows: list[dict]) -> dict:
 
 
 async def evaluate(providers: dict[str, Provider], questions: list[dict], modes: list[str], delay: float = 0.0,
-                   max_tokens: int = 512, repeat: int = 1) -> dict:
+                   max_tokens: int = 512, repeat: int = 1, grow: bool = False) -> dict:
     """Run every configuration over every question (`repeat` times: model answers vary between runs even at temperature 0)."""
     report = {}
     for cfg in configurations(providers, modes):
@@ -108,7 +113,7 @@ async def evaluate(providers: dict[str, Provider], questions: list[dict], modes:
         for rep in range(repeat):
             for q in questions:  # sequential: be gentle with free-tier rate limits
                 qq = {**q, "id": f"{q['id']}#{rep + 1}"} if repeat > 1 else q
-                rows.append(await _run_one(cfg, qq, providers, max_tokens))
+                rows.append(await _run_one(cfg, qq, providers, max_tokens, grow))
                 if delay:
                     await asyncio.sleep(delay)
         n = len(rows)
@@ -116,6 +121,8 @@ async def evaluate(providers: dict[str, Provider], questions: list[dict], modes:
         lo, hi = wilson(correct, n)
         report[cfg["name"]] = {
             "accuracy": round(correct / n, 3) if n else None, "ci95": [round(lo, 3), round(hi, 3)],
+            "correct_when_answered": (round(correct / sum(r["answered"] for r in rows), 3)
+                                      if sum(r["answered"] for r in rows) else None),
             "answered": sum(r["answered"] for r in rows), "questions": n,
             "calls": sum(r["calls"] for r in rows),
             "avg_latency_s": round(sum(r["latency_s"] for r in rows) / n, 2) if n else None,
@@ -182,6 +189,69 @@ def paired(report: dict, mode: str, baseline: str) -> dict:
     return {"fixed": fixed, "broke": broke, "same_right": same_right, "same_wrong": same_wrong}
 
 
+def _unanswered_lines(report: dict, max_tokens: int | None) -> list[str]:
+    """Questions that got NO answer count as wrong, but that measures the token budget, not the model: say so."""
+    out = []
+    for name, r in report.items():
+        d, n = r["diagnostics"], r["questions"]
+        if d.get("unanswered"):
+            cause = f"{d['unanswered_truncated']} of them ran out of tokens" if d["unanswered_truncated"] else "no provider answered"
+            when = r.get("correct_when_answered")
+            out.append(f"  {name}: {d['unanswered']}/{n} unanswered ({cause})" +
+                       (f"; right on {when:.0%} of the questions it did answer" if when is not None else ""))
+    total = sum(r["diagnostics"].get("unanswered_truncated", 0) for r in report.values())
+    if total:
+        at = f" at --max-tokens {max_tokens}" if max_tokens else ""
+        out.append(f"  {total} answers were lost to the token limit{at}. They are counted as wrong, so this table partly measures how "
+                   "much thinking room each model got. Raise --max-tokens (reasoning models often need 4096-8192) or keep "
+                   "answer growth on (the default; --no-grow turns it off).")
+    return out
+
+
+def _question_for(row: dict) -> dict:
+    """The question and gold answer behind a row. Reports written before rows carried them are regenerated from the id."""
+    if row.get("question") and row.get("gold") is not None:
+        return {"question": row["question"], "gold": row["gold"]}
+    base = row["id"].split("#")[0]
+    m = re.fullmatch(r"h(\d+)(?:L(\d))?-(\d+)", base)
+    if m:
+        seed, level, idx = int(m[1]), int(m[2] or 1), int(m[3])
+        q = generate(idx, seed, level)[idx - 1]
+        return {"question": q["question"], "gold": q["gold"]}
+    for q in load_questions():
+        if q["id"] == base:
+            return {"question": q["question"], "gold": q.get("gold")}
+    return {"question": "(question text not available)", "gold": None}
+
+
+def explain(report: dict, only: str | None = None) -> str:
+    """Question by question: where did each mode differ from the best single provider, and what did each answer?"""
+    singles = {k: r for k, r in report.items() if k.startswith("single:") and r["accuracy"] is not None}
+    if not singles:
+        return "No single-provider results to compare against."
+    best = max(singles, key=lambda k: (singles[k]["accuracy"], -singles[k]["calls"]))
+    base = {r["id"]: r for r in report[best]["rows"]}
+    out = [f"Comparing against {best} ({singles[best]['accuracy']:.0%}).  FIXED = mode right, {best} wrong.  BROKE = the reverse."]
+    for name, r in report.items():
+        if name.startswith("single:") or (only and not name.startswith(only)):
+            continue
+        diffs = [(row, base[row["id"]]) for row in r["rows"] if row["id"] in base and row["correct"] != base[row["id"]]["correct"]]
+        out += ["", f"== {name}: {sum(d[0]['correct'] for d in diffs)} fixed, {sum(d[1]['correct'] for d in diffs)} broke"]
+        for row, b in diffs:
+            q = _question_for(row)
+            flags = [f"revised" if row.get("revised") else None, f"judge={row.get('method')}" if row.get("method") else None,
+                     "unreviewed draft" if row.get("unreviewed") else None, f"{row['truncated']} out of tokens" if row.get("truncated") else None,
+                     f"{row['failed_calls']} failed calls" if row.get("failed_calls") else None]
+            out += [f"{'FIXED' if row['correct'] else 'BROKE'}  {row['id']} [{row['category']}]",
+                    f"    question: {q['question'].splitlines()[0][:150]}", f"    gold:     {q['gold']}",
+                    f"    {best}: {b['answer']!r}  ({'right' if b['correct'] else 'wrong'}{'' if b['answered'] else ', unanswered'})",
+                    f"    {name}: {row['answer']!r}  ({'right' if row['correct'] else 'wrong'}{'' if row['answered'] else ', unanswered'})"
+                    + (f"   [{', '.join(f for f in flags if f)}]" if any(flags) else "")]
+            for w in row.get("warnings", [])[:2]:
+                out.append(f"    note: {w}")
+    return "\n".join(out)
+
+
 def _diagnostic_lines(report: dict) -> list[str]:
     """What happened INSIDE the multi-provider modes. Without this a 'consensus' number cannot be interpreted."""
     out = []
@@ -207,11 +277,16 @@ def _diagnostic_lines(report: dict) -> list[str]:
     return out
 
 
-def format_table(report: dict) -> str:
-    lines = [f"{'config':<26}{'accuracy':>9}{'95% CI':>13}{'answered':>10}{'calls':>7}{'avg s':>7}"]
+def format_table(report: dict, max_tokens: int | None = None) -> str:
+    lines = [f"{'config':<26}{'accuracy':>9}{'95% CI':>13}{'answered':>10}{'if answered':>13}{'calls':>7}{'avg s':>7}"]
     for name, r in sorted(report.items(), key=lambda kv: -(kv[1]["accuracy"] or 0)):
         lo, hi = r["ci95"]
-        lines.append(f"{name:<26}{r['accuracy']:>9.1%}{f'{lo:.0%}-{hi:.0%}':>13}{r['answered']:>7}/{r['questions']:<3}{r['calls']:>7}{r['avg_latency_s']:>7}")
+        when = r.get("correct_when_answered")
+        lines.append(f"{name:<26}{r['accuracy']:>9.1%}{f'{lo:.0%}-{hi:.0%}':>13}{r['answered']:>7}/{r['questions']:<3}"
+                     f"{(f'{when:.0%}' if when is not None else '-'):>13}{r['calls']:>7}{r['avg_latency_s']:>7}")
+    unanswered = _unanswered_lines(report, max_tokens)
+    if unanswered:
+        lines += ["", "unanswered questions:"] + unanswered
     diag = _diagnostic_lines(report)
     if diag:
         lines += ["", "inside the modes:"] + diag
@@ -253,6 +328,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--categories", default="", help="file set only: comma list, e.g. logic,code,trap")
     ap.add_argument("--hard", type=int, default=0, help="add N generated hard questions (long arithmetic, calendar, letter "
                     "counting ...) with machine-computed answers")
+    ap.add_argument("--hard-level", type=int, choices=(1, 2, 3), default=1,
+                    help="difficulty of --hard questions: 1 original, 2 harder, 3 hardest (use when the best provider already scores ~90%%)")
     ap.add_argument("--hard-only", action="store_true", help="skip the file set; use only --hard questions")
     ap.add_argument("--seed", type=int, default=1, help="seed for --sample and --hard (same seed, same questions)")
     ap.add_argument("--modes", default="consensus,auto", help="comma list of modes to compare besides each provider alone, e.g. consensus,verify,debate,agents")
@@ -264,8 +341,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--preflight-timeout", type=float, default=25.0, help="seconds a provider may take for the pre-check")
     ap.add_argument("--no-record", action="store_true", help="do not record these requests in the usage database (MIE_DB)")
     ap.add_argument("--repeat", type=int, default=1, help="run the whole set N times (1-5); answers vary between runs")
+    ap.add_argument("--no-grow", action="store_true", help="do not retry once with more tokens when a model runs out before answering")
+    ap.add_argument("--explain", type=Path, metavar="REPORT", help="show, per question, what each mode fixed or broke in a saved report, then exit")
+    ap.add_argument("--only", default="", help="with --explain: only configs starting with this (e.g. verify)")
     ap.add_argument("--max-tokens", type=int, default=512, help="reply budget; reasoning models may need 1024 or more")
     a = ap.parse_args(argv)
+    if a.explain:                     # offline: reads a saved report, needs no providers
+        try:
+            print(explain(json.loads(a.explain.read_text()), a.only or None))
+        except (OSError, ValueError, KeyError) as e:
+            print(f"cannot read {a.explain}: {e}", file=sys.stderr)
+            return 2
+        return 0
+    if not 1 <= a.repeat <= 5:
+        print("--repeat must be between 1 and 5", file=sys.stderr)
+        return 2
 
     print(f"MIE {__version__} evaluation")
     load_env_file(os.environ.get("MIE_ENV_FILE", ".env"))
@@ -306,7 +396,7 @@ def _run(a: argparse.Namespace, providers: dict[str, Provider]) -> int:
     elif a.limit:
         questions = questions[:a.limit]
     if a.hard:
-        questions += generate(a.hard, a.seed)
+        questions += generate(a.hard, a.seed, a.hard_level)
     if not questions:
         print("No questions selected.", file=sys.stderr)
         return 2
@@ -317,9 +407,15 @@ def _run(a: argparse.Namespace, providers: dict[str, Provider]) -> int:
     print(f"{len(questions)} questions x {a.repeat} run(s) x {len(providers)} providers + modes {modes}: about {est} provider calls.")
     if not a.yes and input("This uses your free-tier quota. Continue? [y/N] ").strip().lower() != "y":
         return 1
-    report = asyncio.run(evaluate(providers, questions, modes, a.delay, a.max_tokens, a.repeat))
+    pkg_logger = logging.getLogger("mie")
+    old_level = pkg_logger.level
+    pkg_logger.setLevel(logging.ERROR)    # one warning per failed attempt would bury the table; the report counts them instead
+    try:
+        report = asyncio.run(evaluate(providers, questions, modes, a.delay, a.max_tokens, a.repeat, grow=not a.no_grow))
+    finally:
+        pkg_logger.setLevel(old_level)
     a.out.write_text(json.dumps(report, indent=1))
-    print(format_table(report))
+    print(format_table(report, a.max_tokens))
     print(f"Details: {a.out}")
     return 0
 

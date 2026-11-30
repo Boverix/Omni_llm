@@ -51,8 +51,10 @@ class Run:
 
     async def call(self, spec: AgentSpec, messages: list[Message], avoid: set[str] = frozenset(),
                    max_tokens: int | None = None, round_: int | None = None, provider: Provider | None = None,
-                   grow: bool = False) -> tuple[Stage, ProviderResult | None]:
-        """Run one agent; fail over to at most one other provider. Always records a Stage."""
+                   grow: bool | None = None) -> tuple[Stage, ProviderResult | None]:
+        """Run one agent; fail over to at most one other provider. Always records a Stage.
+        `grow` (retry once with more tokens when the model ran out) defaults to the request's setting."""
+        grow = self.req.grow if grow is None else grow
         cands = [provider] if provider else self.candidates(spec, set(avoid))[:2]
         last_err = "no provider available"
         for p in cands:

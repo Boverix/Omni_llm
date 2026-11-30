@@ -69,6 +69,7 @@ class ChatRequest:
     rounds: int = 2
     max_calls: int = 12
     allow_sensitive: bool = False
+    grow: bool = False   # retry once with more tokens when a reasoning model runs out before answering
 
     @classmethod
     def from_json(cls, data: Any) -> "ChatRequest":
@@ -91,13 +92,15 @@ class ChatRequest:
         temperature = data.get("temperature", 0.7)
         if isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or not 0 <= temperature <= 2:
             raise ValidationError("'temperature' must be a number between 0 and 2")
-        allow = data.get("allow_sensitive", False)
+        allow, grow = data.get("allow_sensitive", False), data.get("grow_on_truncation", False)
         if not isinstance(allow, bool):
             raise ValidationError("'allow_sensitive' must be true or false")
+        if not isinstance(grow, bool):
+            raise ValidationError("'grow_on_truncation' must be true or false")
         return cls(prompt, messages, system, mode, providers, float(temperature),
                    _integer(data, "max_tokens", 1024, 1, 16_384), privacy,
                    _integer(data, "max_providers", None, 1, 6), _integer(data, "rounds", 2, 1, 3),
-                   _integer(data, "max_calls", 12, 2, 20), allow)
+                   _integer(data, "max_calls", 12, 2, 20), allow, grow)
 
     def to_messages(self) -> list[Message]:
         out: list[Message] = []

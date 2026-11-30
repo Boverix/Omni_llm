@@ -145,9 +145,10 @@ async def _call(
 
 
 async def _fan_out(
-    ps: list[Provider], req: ChatRequest, timeout: float, budget: "Budget | None" = None
+    ps: list[Provider], req: ChatRequest, timeout: float, budget: "Budget | None" = None, grow: bool = False
 ) -> list[ProviderResult]:
-    return list(await asyncio.gather(*(_call(p, req, timeout, budget=budget) for p in ps)))
+    call = _call_grow if grow else _call
+    return list(await asyncio.gather(*(call(p, req, timeout, budget=budget) for p in ps)))
 
 
 async def judge_results(

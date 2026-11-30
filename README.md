@@ -134,7 +134,7 @@ Everything uses `sqlite3` from the standard library (`MIE_DB`, default `mie.db`,
 - Not done: learning limits from `x-ratelimit-*` headers (provider formats are unverified), conversation threading.
 
 ## Evaluate before trusting it
-`python -m mie.evaluate --providers gemini,groq,nvidia --hard-only --hard 13 --modes consensus,verify --max-tokens 2048 --delay 3` runs 52 objectively checkable questions
+`python -m mie.evaluate --providers gemini,groq,nvidia --hard-only --hard 32 --hard-level 2 --modes consensus,verify --max-tokens 4096 --delay 3` runs 52 objectively checkable questions
 (`eval/questions.jsonl`) through every configured provider alone and through each mode, then prints accuracy,
 latency and provider calls, so you can see whether consensus actually beats your best single provider.
 **Pick questions that can discriminate.** The 52 hand-written questions are easy: three strong models all score 100%, so
@@ -145,6 +145,21 @@ reversal, gcd, prime factors, base conversion ...); `--hard-only` skips the easy
 them not arithmetic (code tracing, constraint puzzles, word tasks), so `verify`'s calculator gives it no advantage there. The report counts, question by question, how many a mode **fixed**
 and **broke** compared with the best single provider, which is the number to trust at small sample sizes. Use at least
 about 30 questions before believing a difference.
+
+**Run out of tokens is not the same as wrong.** Reasoning models spend their reply budget thinking; if it runs out they return
+nothing, which would be scored as a wrong answer and make the table measure thinking room instead of accuracy (a real run lost
+about 48 answers this way at 2048 tokens). The evaluator therefore retries such a call once with double the tokens (`--no-grow`
+turns that off), counts the retry in calls and tokens, and the report shows, for every row, how many questions went unanswered
+and why, plus accuracy *when answered*. The same retry is available to API users as `"grow_on_truncation": true`.
+
+**Difficulty.** `--hard-level 2|3` uses longer numbers, strings and lists (level 1 is frozen: its questions are byte-identical
+across versions so old results stay comparable). Use it when the best provider already scores about 90%: a mode cannot show it
+helps if there is almost nothing left to fix.
+
+**Why did a mode win or lose?** `python -m mie.evaluate --explain eval-report.json [--only verify]` works offline on a saved
+report and lists, question by question, what a mode fixed or broke compared with the best single provider: the question, the
+gold answer, both answers, and whether the draft was revised or the judge fell back. Look at the broken ones before drawing
+conclusions from the accuracy numbers.
 
 It uses real quota (it prints an estimate and asks first). Before the run it sends one tiny request to each provider and
 skips the ones that would waste it (bad key, no credits, wrong model id, or slower than 25 s); `--providers` picks a subset,
@@ -160,6 +175,7 @@ results: treat differences of a few points as noise.
 - `POST /api/chat/stream`: same body, answered as server-sent events (see above)
 - `POST /api/chat` with `{prompt | messages, system?, mode: "single"|"multi"|"consensus"|"auto"|"verify"|"agents"|"debate",
   providers?, privacy?: "any"|"no-training", max_providers?, rounds? (1-3), max_calls? (2-20), temperature?, max_tokens?}`.
+  `grow_on_truncation: true` retries once with double the tokens when a model runs out before answering.
   Response: `answer`, `results[]`, `routing`, `consensus` and `workflow` (stages, budget, warnings; when applicable), `calls`, `skipped`.
 
 If `APP_TOKEN` is set, send `Authorization: Bearer <token>`.
