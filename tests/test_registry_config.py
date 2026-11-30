@@ -33,6 +33,36 @@ class ConfigTests(unittest.TestCase):
             load_env_file(f, env)
         self.assertEqual(env, {"KEEP": "real", "A": "1", "B": "two words", "C": "3", "EMPTY": ""})
 
+    def parse(self, text):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d, ".env")
+            f.write_text(text)
+            env = {}
+            load_env_file(f, env)
+            return env
+
+    def test_inline_comments(self):
+        env = self.parse("A=http://192.168.1.150:8080/v1       # llama.cpp: http://localhost:8080/v1\n"
+                         "B=value # note\nC=\"quoted # not a comment\"   # but this is\nD='single' # c\n"
+                         "E=http://x/page#anchor\nF=abc#def\nG= spaced   \nH=  # only a comment\nI=\"unterminated\n")
+        self.assertEqual(env["A"], "http://192.168.1.150:8080/v1")
+        self.assertEqual(env["B"], "value")
+        self.assertEqual(env["C"], "quoted # not a comment")
+        self.assertEqual(env["D"], "single")
+        self.assertEqual(env["E"], "http://x/page#anchor")      # no whitespace before '#': part of the value
+        self.assertEqual(env["F"], "abc#def")
+        self.assertEqual(env["G"], "spaced")
+        self.assertEqual(env["H"], "")
+        self.assertEqual(self.parse("COLOR=#fff\n")["COLOR"], "#fff")
+        self.assertEqual(env["I"], '"unterminated')
+
+    def test_the_real_world_env_file(self):
+        env = self.parse("HOST=192.168.1.101\nLLAMACPP_MODEL=qwen3   # llama.cpp\nLLAMACPP_API_KEY= xxxx\n"
+                         "GEMINI_API_KEY= xxxx\nGEMINI_MODEL=gemini-3.5-flash-lite\nGROQ_API_KEY=\n")
+        self.assertEqual((env["LLAMACPP_MODEL"], env["LLAMACPP_API_KEY"], env["GROQ_API_KEY"]), ("qwen3", "xxxx", ""))
+        from mie.providers.registry import build_providers
+        self.assertEqual(set(build_providers(env)), {"gemini", "llamacpp"})
+
     def test_missing_file_is_fine(self):
         self.assertEqual(load_env_file("/nonexistent/.env", {}), 0)
 

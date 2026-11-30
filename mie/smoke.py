@@ -48,6 +48,9 @@ async def check_provider(p: Provider, timeout: float = 30.0, check_models: bool 
     if p.model.startswith(("http://", "https://")):
         out["warnings"].append(f"the model name looks like a URL: did you put the address in {p.name.upper()}_MODEL? "
                                f"It belongs in {p.name.upper()}_BASE_URL; the model is the name the server serves")
+    if any(c.isspace() for c in p.model):
+        out["warnings"].append(f"the model name contains whitespace: check {p.name.upper()}_MODEL in .env "
+                               "(a trailing '# comment' or stray text?)")
     if check_models:
         try:
             names = await p.list_models(timeout)

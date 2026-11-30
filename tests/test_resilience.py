@@ -279,6 +279,11 @@ class SmokeTests(unittest.IsolatedAsyncioTestCase):
         r = await smoke.check_provider(self.provider(model="llama-3"), check_models=False)
         self.assertFalse(any("URL" in w for w in r["warnings"]))
 
+    async def test_whitespace_in_model_name_is_flagged(self):
+        self.ok_reply()
+        r = await smoke.check_provider(self.provider(model="qwen3       # llama.cpp"), check_models=False)
+        self.assertTrue(any("whitespace" in w and "GROQ_MODEL" in w for w in r["warnings"]))
+
     def test_smoke_main_suppresses_duplicate_log_lines_and_restores_level(self):
         import logging
         self.up.json(401, {"error": {"message": "bad"}})
