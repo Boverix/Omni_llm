@@ -93,21 +93,38 @@ def _kind(routing: Routing) -> str:
     return "general"
 
 
-def _needs_revision(verification, critique, security, tool_checks) -> list[str]:
-    why = []
+def _needs_revision(verification, critique, security, tool_checks) -> list[tuple[str, str]]:
+    """Every reason to overrule the draft, as (source, text). Sources: verification, tool, critic, security."""
+    why: list[tuple[str, str]] = []
     if verification:
         if verification["verdict"] == "fail":
-            why.append("verification verdict: fail")
-        why += [f"verification issue ({i['severity']}): {i['problem'][:80]}" for i in verification["issues"]
+            why.append(("verification", "verification verdict: fail"))
+        why += [("verification", f"verification issue ({i['severity']}): {i['problem'][:80]}") for i in verification["issues"]
                 if i["severity"] in ("medium", "high")]
-    why += [f"arithmetic check failed: {c['expression']} != {c['claimed']} (computed {c['computed']})"
+    why += [("tool", f"arithmetic check failed: {c['expression']} != {c['claimed']} (computed {c['computed']})")
             for c in tool_checks if c["match"] is False]
     if critique and critique["severity"] == "major":
-        why.append("critic: major weaknesses")
+        why.append(("critic", "critic: major weaknesses"))
     if security:
-        why += [f"security finding ({f['severity']}): {f['title'][:80]}" for f in security["findings"]
+        why += [("security", f"security finding ({f['severity']}): {f['title'][:80]}") for f in security["findings"]
                 if f["severity"] in ("high", "critical")]
     return why
+
+
+def _revision_allowed(policy: str, sources: set[str]) -> bool:
+    """May the draft be overruled? Model reviewers can be wrong, and a wrong review that overrules a right draft makes the answer
+    worse, so stricter policies require more than one model's opinion:
+      any        - any reason (the original behaviour)
+      agreement  - the arithmetic checker found a mismatch, or two different reviewers independently raised a blocking reason
+      tool       - only a deterministic arithmetic mismatch (ground truth, not opinion)
+    """
+    if not sources:
+        return False
+    if policy == "tool":
+        return "tool" in sources
+    if policy == "agreement":
+        return "tool" in sources or len(sources) >= 2
+    return True
 
 
 async def run_pipeline(name: str, run: Run, routing: Routing, reviewers: list[str] | None = None) -> ChatResponse:
@@ -149,10 +166,14 @@ async def run_pipeline(name: str, run: Run, routing: Routing, reviewers: list[st
     if not any((verification, critique, security)):
         run.warnings.append("no reviewer produced usable output; the draft is unreviewed")
 
-    reasons = _needs_revision(verification, critique, security, report["tool_checks"])
-    report["revision_reasons"] = reasons
+    found = _needs_revision(verification, critique, security, report["tool_checks"])
+    reasons, sources = [text for _, text in found], {src for src, _ in found}
+    report.update(revision_reasons=reasons, revision_sources=sorted(sources), revise_policy=req.revise_when, revision_blocked=False)
     final = draft
-    if reasons:
+    if reasons and not _revision_allowed(req.revise_when, sources):
+        report["revision_blocked"] = True                 # concerns are reported, but a model's opinion alone does not overrule the draft
+        report["open_issues"] = reasons
+    elif reasons:
         spec = AGENTS["synthesis"]
         blocks = {}
         if verification: blocks["review_verification"] = _render(verification, report["tool_checks"])

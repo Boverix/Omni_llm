@@ -136,6 +136,7 @@ class Provider(ABC):
     privacy: str  # "no-training" | "may-train" | "unknown" - used by routing in Phase 2
     health: ProviderHealth
     timeout: float | None = None   # per-provider call timeout override (slow local models)
+    priority: int | None = None    # position in MIE_PREFER (0 = most preferred); None = not listed
     tags: frozenset = frozenset()  # e.g. code, reasoning, research, fast, strong, judge
     context_tokens: int | None = None
 

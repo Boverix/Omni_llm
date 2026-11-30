@@ -28,7 +28,7 @@ from mie.providers.base import Provider
 from mie.providers.registry import build_providers
 from mie.recording import attach_cli_recording
 from mie.smoke import check_provider
-from mie.schemas import ChatRequest
+from mie.schemas import REVISE_WHEN, ChatRequest
 
 DEFAULT_QUESTIONS = Path(__file__).resolve().parent.parent / "eval" / "questions.jsonl"
 INSTRUCTION = "\n\nAnswer concisely. Put the final answer on the last line as 'ANSWER: <answer>'."
@@ -58,6 +58,8 @@ async def _run_one(cfg: dict, q: dict, providers: dict[str, Provider], max_token
     resp = await run_chat(req, providers)
     c, w = resp.consensus or {}, resp.workflow or {}
     judge_calls = c.get("judge_attempts", [])
+    stages = w.get("stages") or []
+    draft = stages[0].get("output") if w.get("name") in ("verify", "agents") and stages and stages[0].get("ok") else None
     truncated = sum(r.error_kind == "truncated" for r in resp.results) + sum(j.get("error_kind") == "truncated" for j in judge_calls)
     return {"id": q["id"], "category": q["category"], "correct": is_correct(resp.answer, q["expect"]),
             "question": q["question"][:300], "gold": q.get("gold"), "unanswered_truncated": resp.answer is None and truncated > 0,
@@ -65,18 +67,41 @@ async def _run_one(cfg: dict, q: dict, providers: dict[str, Provider], max_token
             "latency_s": round(time.monotonic() - start, 2), "answer": extract_answer(resp.answer)[:120],
             # what actually happened inside the mode, so a result can be interpreted:
             "method": c.get("method"), "judge": c.get("judge"), "judge_participant": c.get("judge_is_participant"),
+            "drafter": stages[0].get("provider") if draft else None,
+            "draft": extract_answer(draft)[:120] if draft else None,
+            "draft_correct": is_correct(draft, q["expect"]) if draft else None,       # was the draft right BEFORE review?
+            "revision_sources": w.get("revision_sources", []), "revision_blocked": bool(w.get("revision_blocked")),
             "revised": bool(w.get("revised")), "unreviewed": any("unreviewed" in x for x in w.get("warnings", [])),
             "truncated": truncated,
             "failed_calls": sum(not r.ok for r in resp.results) + sum(not j.get("ok") for j in judge_calls),
             "warnings": [x[:120] for x in (c.get("warnings", []) + w.get("warnings", []))][:5]}
 
 
-def configurations(providers: dict[str, Provider], modes: list[str]) -> list[dict]:
+MULTI_MODES = ("consensus", "debate", "multi")
+
+
+def parse_mode(spec: str) -> tuple[str, str | None]:
+    """'verify:tool' -> ('verify', 'tool'). Only verify/agents take a policy (see workflows._revision_allowed)."""
+    mode, _, policy = spec.partition(":")
+    if mode not in ("single", "multi", "consensus", "auto", "debate", "verify", "agents"):
+        raise ValueError(f"unknown mode {mode!r}")
+    if policy and (mode not in ("verify", "agents") or policy not in REVISE_WHEN):
+        raise ValueError(f"{spec!r}: only verify/agents accept a policy, one of {', '.join(REVISE_WHEN)}")
+    return mode, policy or None
+
+
+def configurations(providers: dict[str, Provider], modes: list[str], max_providers: int | None = None) -> list[dict]:
     cfgs = [{"name": f"single:{n}", "request": {"mode": "single", "providers": [n]}} for n in providers]
     for m in modes:
         if m == "multi-vote":
             continue
-        cfgs.append({"name": m, "request": {"mode": m}})
+        mode, policy = parse_mode(m)
+        req: dict = {"mode": mode}
+        if policy:
+            req["revise_when"] = policy
+        if max_providers and mode in MULTI_MODES:      # e.g. 2 answerers + a third provider left over as an independent judge
+            req["max_providers"] = max_providers
+        cfgs.append({"name": m, "request": req})
     return cfgs
 
 
@@ -94,7 +119,19 @@ def _diagnostics(rows: list[dict]) -> dict:
     n = len(rows)
     count = lambda key, value=True: sum(r.get(key) == value for r in rows)
     total = lambda key: sum(int(r.get(key) or 0) for r in rows)
-    return {"unanswered": sum(not r.get("answered", True) for r in rows),
+    with_draft = [r for r in rows if r.get("draft_correct") is not None]
+    revised = [r for r in with_draft if r.get("revised")]
+    def split(group):
+        return {"revised": len(group), "fixed": sum((not r["draft_correct"]) and r["correct"] for r in group),
+                "broke": sum(r["draft_correct"] and not r["correct"] for r in group)}
+    drafters: dict[str, int] = {}
+    for r in with_draft:
+        drafters[r.get("drafter") or "?"] = drafters.get(r.get("drafter") or "?", 0) + 1
+    review = {"drafters": drafters, "drafts": len(with_draft), "drafts_right": sum(bool(r["draft_correct"]) for r in with_draft),
+              "blocked": sum(bool(r.get("revision_blocked")) for r in with_draft), **split(revised),
+              "on_tool": split([r for r in revised if "tool" in r.get("revision_sources", [])]),
+              "on_opinion": split([r for r in revised if "tool" not in r.get("revision_sources", [])])}
+    return {"review": review, "unanswered": sum(not r.get("answered", True) for r in rows),
             "unanswered_truncated": sum(bool(r.get("unanswered_truncated")) for r in rows),
             "judged": count("method", "judge"), "heuristic_fallbacks": count("method", "heuristic"),
             "single_response": count("method", "single-response"), "no_responders": count("method", "none"),
@@ -105,10 +142,10 @@ def _diagnostics(rows: list[dict]) -> dict:
 
 
 async def evaluate(providers: dict[str, Provider], questions: list[dict], modes: list[str], delay: float = 0.0,
-                   max_tokens: int = 512, repeat: int = 1, grow: bool = False) -> dict:
+                   max_tokens: int = 512, repeat: int = 1, grow: bool = False, max_providers: int | None = None) -> dict:
     """Run every configuration over every question (`repeat` times: model answers vary between runs even at temperature 0)."""
     report = {}
-    for cfg in configurations(providers, modes):
+    for cfg in configurations(providers, modes, max_providers):
         rows = []
         for rep in range(repeat):
             for q in questions:  # sequential: be gentle with free-tier rate limits
@@ -247,6 +284,10 @@ def explain(report: dict, only: str | None = None) -> str:
                     f"    {best}: {b['answer']!r}  ({'right' if b['correct'] else 'wrong'}{'' if b['answered'] else ', unanswered'})",
                     f"    {name}: {row['answer']!r}  ({'right' if row['correct'] else 'wrong'}{'' if row['answered'] else ', unanswered'})"
                     + (f"   [{', '.join(f for f in flags if f)}]" if any(flags) else "")]
+            if row.get("draft") is not None:
+                out.append(f"    draft before review: {row['draft']!r} ({'right' if row.get('draft_correct') else 'wrong'})"
+                           + (f"; revised because of: {', '.join(row.get('revision_sources', [])) or 'n/a'}" if row.get("revised") else "")
+                           + ("; revision blocked by policy" if row.get("revision_blocked") else ""))
             for w in row.get("warnings", [])[:2]:
                 out.append(f"    note: {w}")
     return "\n".join(out)
@@ -265,6 +306,14 @@ def _diagnostic_lines(report: dict) -> list[str]:
                         f"single answer {d['single_response']}, none {d['no_responders']}; judge also wrote an answer in {d['judge_participant']}")
         if name.startswith(("verify", "agents")) or d["revised"] or d["unreviewed"]:
             bits.append(f"revised {d['revised']}, unreviewed drafts {d['unreviewed']}")
+        rv = d.get("review")
+        if rv and rv["drafts"]:
+            t, o = rv["on_tool"], rv["on_opinion"]
+            who = ", ".join(f"{n} x{c}" for n, c in sorted(rv.get("drafters", {}).items()))
+            bits.append(f"drafts written by {who}; right BEFORE review {rv['drafts_right']}/{rv['drafts']}; review fixed {rv['fixed']} and broke {rv['broke']} "
+                        f"(net {rv['fixed'] - rv['broke']:+d}); on calculator evidence revised {t['revised']} (fixed {t['fixed']}, broke {t['broke']}); "
+                        f"on reviewer opinion only revised {o['revised']} (fixed {o['fixed']}, broke {o['broke']})"
+                        + (f"; policy blocked {rv['blocked']}" if rv["blocked"] else ""))
         if d["truncated_calls"] or d["failed_calls"]:
             bits.append(f"{d['failed_calls']} failed calls ({d['truncated_calls']} out of tokens)")
         bits.append(f"{d['tokens_per_question']} tokens/question")
@@ -274,53 +323,97 @@ def _diagnostic_lines(report: dict) -> list[str]:
                        "'pick the most similar answer', not consensus. Fix the judge (python -m mie.smoke) before trusting this number.")
         if d["unreviewed"]:
             out.append(f"    WARNING: {d['unreviewed']} drafts were never reviewed (reviewers returned nothing usable).")
+        if rv and rv["broke"] > rv["fixed"]:
+            out.append(f"    WARNING: review made answers WORSE ({rv['broke']} right drafts overruled, {rv['fixed']} wrong ones repaired)."
+                       " Try the stricter policies (--modes verify:agreement,verify:tool) and read --explain.")
     return out
 
 
-def format_table(report: dict, max_tokens: int | None = None) -> str:
+def suggest(report: dict) -> list[str]:
+    """Turn the single-provider results into settings: which provider to prefer and who should judge. A hint, not a verdict."""
+    singles = {k[len("single:"):]: r for k, r in report.items() if k.startswith("single:") and r["accuracy"] is not None}
+    if len(singles) < 2:
+        return []
+    order = sorted(singles, key=lambda n: (-singles[n]["accuracy"], singles[n]["calls"], singles[n]["avg_latency_s"] or 0, n))
+    top, second = singles[order[0]], singles[order[1]]
+    out = ["", "suggested from this run (single-provider accuracy, then fewer calls, then speed):",
+           f"  MIE_PREFER={','.join(order)}", f"  JUDGE_PROVIDER={order[0]}"]
+    if second["ci95"][1] >= top["ci95"][0] and second["accuracy"] >= top["accuracy"] - 0.2:
+        out.append(f"  note: {order[0]} and {order[1]} are within each other's confidence interval; their order is a hint, not a finding.")
+    return out
+
+
+def _result_rows(report: dict) -> list[str]:
     lines = [f"{'config':<26}{'accuracy':>9}{'95% CI':>13}{'answered':>10}{'if answered':>13}{'calls':>7}{'avg s':>7}"]
     for name, r in sorted(report.items(), key=lambda kv: -(kv[1]["accuracy"] or 0)):
         lo, hi = r["ci95"]
         when = r.get("correct_when_answered")
         lines.append(f"{name:<26}{r['accuracy']:>9.1%}{f'{lo:.0%}-{hi:.0%}':>13}{r['answered']:>7}/{r['questions']:<3}"
                      f"{(f'{when:.0%}' if when is not None else '-'):>13}{r['calls']:>7}{r['avg_latency_s']:>7}")
-    unanswered = _unanswered_lines(report, max_tokens)
-    if unanswered:
-        lines += ["", "unanswered questions:"] + unanswered
-    diag = _diagnostic_lines(report)
-    if diag:
-        lines += ["", "inside the modes:"] + diag
-    singles = {k: r for k, r in report.items() if k.startswith("single:") and r["accuracy"] is not None}
+    return lines
+
+
+def _category_lines(report: dict) -> list[str]:
     cats = sorted({c for r in report.values() for c in r["by_category"]})
-    if len(cats) > 1:
-        lines.append("")
-        lines.append("accuracy by category:")
-        lines.append(f"{'config':<26}" + "".join(f"{c[:11]:>12}" for c in cats))
-        for name, r in report.items():
-            lines.append(f"{name:<26}" + "".join(f"{r['by_category'].get(c, float('nan')):>12.0%}" for c in cats))
-    if singles:
-        best = max(singles, key=lambda k: (singles[k]["accuracy"], -singles[k]["calls"]))
-        n = singles[best]["questions"]
-        lines.append("")
-        lines.append(f"vs the best single provider ({best}, {singles[best]['accuracy']:.0%}), question by question:")
-        for k, r in report.items():
-            if k.startswith("single:") or r["accuracy"] is None:
-                continue
-            c = paired(report, k, best)
-            per_q = r["calls"] / max(1, r["questions"])
-            lines.append(f"  {k}: fixed {c['fixed']}, broke {c['broke']} (net {c['fixed'] - c['broke']:+d} of {n}; "
-                         f"sign test p={sign_test_p(c['fixed'], c['broke']):.2f}); "
-                         f"{per_q:.1f} calls/question vs {singles[best]['calls'] / max(1, n):.1f}")
-        lines.append(f"  With {n} questions one question is {100 / max(1, n):.1f} points. p is the chance of a split at least this uneven "
-                     "if the mode made no real difference; below 0.05 is reasonable evidence, above 0.2 is noise. "
-                     f"'Best single' was picked after seeing these results, which favours the baseline.")
-        if all(r["accuracy"] >= 0.98 for r in singles.values()):
-            lines.append("  Every single provider is near 100%: this question set is too easy to compare anything. "
-                         "Add --hard 30 for questions single models actually get wrong.")
-    return "\n".join(lines)
+    if len(cats) < 2:
+        return []
+    lines = ["", "accuracy by category:", f"{'config':<26}" + "".join(f"{c[:11]:>12}" for c in cats)]
+    for name, r in report.items():
+        lines.append(f"{name:<26}" + "".join(f"{r['by_category'].get(c, float('nan')):>12.0%}" for c in cats))
+    return lines
 
 
-def main(argv: list[str] | None = None) -> int:
+def _own_draft_lines(report: dict, singles: dict) -> list[str]:
+    """verify/agents measured against the drafts THEY wrote: the fair test of a review step."""
+    lines = []
+    for k, r in report.items():
+        rv = r["diagnostics"].get("review") if not k.startswith("single:") else None
+        if not rv or not rv["drafts"]:
+            continue
+        drafters = rv.get("drafters", {})
+        alone = [f"{d} alone {singles['single:' + d]['accuracy']:.0%}" for d in drafters if "single:" + d in singles]
+        solo = f" ({', '.join(alone)})" if alone else ""
+        lines.append(f"  {k} vs its OWN drafts from {', '.join(drafters)}{solo}: review fixed {rv['fixed']}, broke {rv['broke']} "
+                     f"(net {rv['fixed'] - rv['broke']:+d}; sign test p={sign_test_p(rv['fixed'], rv['broke']):.2f}). This, not the line above, "
+                     "is the fair test of a review step when the drafter is not the best provider.")
+    return lines
+
+
+def _comparison_lines(report: dict) -> list[str]:
+    singles = {k: r for k, r in report.items() if k.startswith("single:") and r["accuracy"] is not None}
+    if not singles:
+        return []
+    best = max(singles, key=lambda k: (singles[k]["accuracy"], -singles[k]["calls"]))
+    n = singles[best]["questions"]
+    lines = ["", f"vs the best single provider ({best}, {singles[best]['accuracy']:.0%}), question by question:"]
+    for k, r in report.items():
+        if k.startswith("single:") or r["accuracy"] is None:
+            continue
+        c = paired(report, k, best)
+        per_q = r["calls"] / max(1, r["questions"])
+        lines.append(f"  {k}: fixed {c['fixed']}, broke {c['broke']} (net {c['fixed'] - c['broke']:+d} of {n}; "
+                     f"sign test p={sign_test_p(c['fixed'], c['broke']):.2f}); "
+                     f"{per_q:.1f} calls/question vs {singles[best]['calls'] / max(1, n):.1f}")
+    lines += _own_draft_lines(report, singles)
+    lines.append(f"  With {n} questions one question is {100 / max(1, n):.1f} points. p is the chance of a split at least this uneven "
+                 "if the mode made no real difference; below 0.05 is reasonable evidence, above 0.2 is noise. "
+                 "'Best single' was picked after seeing these results, which favours the baseline.")
+    if all(r["accuracy"] >= 0.98 for r in singles.values()):
+        lines.append("  Every single provider is near 100%: this question set is too easy to compare anything. "
+                     "Add --hard 30 (and --hard-level 2) for questions single models actually get wrong.")
+    return lines
+
+
+def format_table(report: dict, max_tokens: int | None = None) -> str:
+    lines = _result_rows(report)
+    for title, section in (("unanswered questions:", _unanswered_lines(report, max_tokens)),
+                           ("inside the modes:", _diagnostic_lines(report))):
+        if section:
+            lines += ["", title] + section
+    return "\n".join(lines + _category_lines(report) + _comparison_lines(report) + suggest(report))
+
+
+def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--questions", type=Path, default=DEFAULT_QUESTIONS)
     ap.add_argument("--limit", type=int, default=None, help="use only the first N questions of the file set")
@@ -332,7 +425,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="difficulty of --hard questions: 1 original, 2 harder, 3 hardest (use when the best provider already scores ~90%%)")
     ap.add_argument("--hard-only", action="store_true", help="skip the file set; use only --hard questions")
     ap.add_argument("--seed", type=int, default=1, help="seed for --sample and --hard (same seed, same questions)")
-    ap.add_argument("--modes", default="consensus,auto", help="comma list of modes to compare besides each provider alone, e.g. consensus,verify,debate,agents")
+    ap.add_argument("--modes", default="consensus,auto", help="comma list of modes to compare besides each provider alone, e.g. consensus,verify,debate,agents; verify and agents take a policy: verify:agreement, verify:tool (when may a review overrule the draft)")
+    ap.add_argument("--max-providers", type=int, default=None, help="answerers per consensus/debate/multi run; with 2 of 3 providers the third can judge independently")
     ap.add_argument("--delay", type=float, default=0.0, help="seconds to wait between questions (rate limits)")
     ap.add_argument("--out", type=Path, default=Path("eval-report.json"))
     ap.add_argument("--yes", action="store_true", help="skip the quota confirmation")
@@ -345,7 +439,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--explain", type=Path, metavar="REPORT", help="show, per question, what each mode fixed or broke in a saved report, then exit")
     ap.add_argument("--only", default="", help="with --explain: only configs starting with this (e.g. verify)")
     ap.add_argument("--max-tokens", type=int, default=512, help="reply budget; reasoning models may need 1024 or more")
-    a = ap.parse_args(argv)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    a = _build_parser().parse_args(argv)
     if a.explain:                     # offline: reads a saved report, needs no providers
         try:
             print(explain(json.loads(a.explain.read_text()), a.only or None))
@@ -401,9 +499,15 @@ def _run(a: argparse.Namespace, providers: dict[str, Provider]) -> int:
         print("No questions selected.", file=sys.stderr)
         return 2
     modes = [m for m in a.modes.split(",") if m]
+    try:
+        configurations({}, modes)
+    except ValueError as e:
+        print(f"--modes: {e}", file=sys.stderr)
+        return 2
     if len(providers) < 2 and any(m in ("consensus", "debate", "verify", "agents", "auto") for m in modes):
         print(f"Note: only {len(providers)} provider(s) usable, so multi-provider modes cannot show a real comparison.")
-    est = estimate_calls(configurations(providers, modes), len(providers), len(questions) * a.repeat)
+    cfgs = configurations(providers, modes, a.max_providers)
+    est = estimate_calls(cfgs, len(providers), len(questions) * a.repeat)
     print(f"{len(questions)} questions x {a.repeat} run(s) x {len(providers)} providers + modes {modes}: about {est} provider calls.")
     if not a.yes and input("This uses your free-tier quota. Continue? [y/N] ").strip().lower() != "y":
         return 1
@@ -411,7 +515,8 @@ def _run(a: argparse.Namespace, providers: dict[str, Provider]) -> int:
     old_level = pkg_logger.level
     pkg_logger.setLevel(logging.ERROR)    # one warning per failed attempt would bury the table; the report counts them instead
     try:
-        report = asyncio.run(evaluate(providers, questions, modes, a.delay, a.max_tokens, a.repeat, grow=not a.no_grow))
+        report = asyncio.run(evaluate(providers, questions, modes, a.delay, a.max_tokens, a.repeat, grow=not a.no_grow,
+                                      max_providers=a.max_providers))
     finally:
         pkg_logger.setLevel(old_level)
     a.out.write_text(json.dumps(report, indent=1))

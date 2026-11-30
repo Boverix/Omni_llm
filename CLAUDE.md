@@ -32,6 +32,8 @@
 - `evalgen` level 1 is frozen (pinned by hash in `tests/test_evalgen.py`): change difficulty only through new levels.
 - When a text replacement in a script "should have" applied, check it did (an unmatched `str.replace` is silent): twice a missing
   `--repeat` check and `--explain` branch went unnoticed until a test exercised the CLI path.
+- A reviewer model can be wrong and overrule a right draft: any change to `verify`/`agents` is judged by `review fixed N, broke M` from
+  `python -m mie.evaluate`, not by how plausible it sounds. Routing order for ties is `MIE_PREFER`, then alphabetical.
 - Evaluation claims need the diagnostics (`judge decided N/M`) and the paired fixed/broke numbers, never accuracy alone.
 - Roadmap: Phases 1-4 complete. Ideas not done: token-by-token streaming (needs provider SSE in the adapter), provider-native
   JSON mode (unverified per provider), more non-arithmetic evaluation categories.

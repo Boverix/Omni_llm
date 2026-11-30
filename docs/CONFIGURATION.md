@@ -23,6 +23,7 @@ servers `OLLAMA`, `LMSTUDIO`, `LLAMACPP`.
 | `<NAME>_TPD` | none | Tokens per UTC day, same behaviour. |
 | `<NAME>_TIMEOUT` | 45 s (local servers 180 s) | Seconds per call. |
 | `CLOUDFLARE_ACCOUNT_ID` | none | Required for Cloudflare Workers AI. |
+| `MIE_PREFER` | none | Comma list of provider names, best first (`groq,nvidia,gemini`). Automatic ordering (single mode, and which providers answer in consensus/debate/verify) follows it. It yields when a provider is unavailable or within 10% of its daily cap. Without it, ties break alphabetically. `python -m mie.evaluate` prints a suggested value from your own results. |
 | `JUDGE_PROVIDER` | none | Preferred judge for `consensus`/`debate`. Set it to a fast provider when you also use a slow local model. |
 
 ## Server and security

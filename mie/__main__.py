@@ -30,6 +30,9 @@ def main() -> int:
             print("ERROR:", e, file=sys.stderr)
         return 2
     providers = build_providers()
+    for name in dict.fromkeys(n.strip().lower() for n in os.environ.get("MIE_PREFER", "").split(",") if n.strip()):
+        if name not in providers:
+            print(f"WARNING: MIE_PREFER lists {name!r}, which is not a configured provider (configured: {', '.join(providers) or 'none'})", file=sys.stderr)
     db = db_path(os.environ)
     content = os.environ.get("STORE_CONTENT", "") == "1"
     days = os.environ.get("MIE_RETENTION_DAYS", "")

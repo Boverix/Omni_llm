@@ -7,6 +7,7 @@
 <textarea id="prompt" placeholder="Ask something..."></textarea>
 <div class="row">
   <select id="mode"><option value="auto">Auto (router decides)</option><option value="consensus">Consensus (compare + judge)</option><option value="verify">Verify (draft + review + fix)</option><option value="agents">Agents (pipeline by task)</option><option value="debate">Debate (rounds + judge)</option><option value="multi">Multi AI (parallel)</option><option value="single">Single AI (failover)</option></select>
+  <select id="revise" title="verify/agents: when may a reviewer overrule the draft?"><option value="any">Review may overrule: any concern</option><option value="agreement">Review may overrule: two reviewers agree</option><option value="tool">Review may overrule: calculator evidence only</option></select>
   <select id="privacy"><option value="any">Any provider</option><option value="no-training">No-training providers only</option></select>
   <label class="meta"><input type="checkbox" id="live" checked> live progress</label>
   <label class="meta" title="temperature 0: the same question gives the same answer, and repeats can be served from the cache"><input type="checkbox" id="det"> reproducible (cacheable)</label>

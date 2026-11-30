@@ -91,6 +91,10 @@ def build_providers(env: dict[str, str] | None = None) -> dict[str, Provider]:
             timeout=_float(env, f"{name.upper()}_TIMEOUT") or preset.timeout,
             context_tokens=int(ctx) if (ctx := env.get(f"{name.upper()}_CONTEXT", "").strip()).isdigit() else None,
         )
+    prefer = [n.strip().lower() for n in env.get("MIE_PREFER", "").split(",") if n.strip()]
+    for rank_, name in enumerate(dict.fromkeys(prefer)):      # unknown names are ignored here; the server warns at startup
+        if name in out:
+            out[name].priority = rank_
     return out
 
 

@@ -6,6 +6,7 @@ from typing import Any
 
 MODES = ("single", "multi", "consensus", "auto", "debate", "verify", "agents")
 PRIVACY = ("any", "no-training")
+REVISE_WHEN = ("any", "agreement", "tool")   # when verify/agents may overrule a draft: see workflows._revision_allowed
 ROLES = ("system", "user", "assistant")
 
 
@@ -70,6 +71,7 @@ class ChatRequest:
     max_calls: int = 12
     allow_sensitive: bool = False
     grow: bool = False   # retry once with more tokens when a reasoning model runs out before answering
+    revise_when: str = "any"   # verify/agents: "any" reason, "agreement" of two reviewers (or the calculator), or only "tool" evidence
 
     @classmethod
     def from_json(cls, data: Any) -> "ChatRequest":
@@ -92,6 +94,9 @@ class ChatRequest:
         temperature = data.get("temperature", 0.7)
         if isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or not 0 <= temperature <= 2:
             raise ValidationError("'temperature' must be a number between 0 and 2")
+        revise = data.get("revise_when", "any")
+        if revise not in REVISE_WHEN:
+            raise ValidationError(f"'revise_when' must be one of {REVISE_WHEN}")
         allow, grow = data.get("allow_sensitive", False), data.get("grow_on_truncation", False)
         if not isinstance(allow, bool):
             raise ValidationError("'allow_sensitive' must be true or false")
@@ -100,7 +105,7 @@ class ChatRequest:
         return cls(prompt, messages, system, mode, providers, float(temperature),
                    _integer(data, "max_tokens", 1024, 1, 16_384), privacy,
                    _integer(data, "max_providers", None, 1, 6), _integer(data, "rounds", 2, 1, 3),
-                   _integer(data, "max_calls", 12, 2, 20), allow, grow)
+                   _integer(data, "max_calls", 12, 2, 20), allow, grow, revise)
 
     def to_messages(self) -> list[Message]:
         out: list[Message] = []

@@ -33,7 +33,7 @@ Find valid model ids for your key: `GET /api/providers/<name>/models`. A provide
     research tasks use the data-analysis and research agents (about 4-6 calls).
   - `debate` - 2-4 providers answer, critique each other for up to `rounds` rounds (stops early when nobody changes
     position), then the judge consolidates.
-- **Routing** (`mie/routing.py`, no extra model calls): task kind/complexity, estimated context size, privacy
+- **Routing** (`mie/routing.py`, no extra model calls; `MIE_PREFER=groq,nvidia,gemini` puts providers you trust first, otherwise ties go alphabetical): task kind/complexity, estimated context size, privacy
   requirement (`privacy: "no-training"`), provider health and cooldowns, local RPM headroom, observed latency, and
   capability tags you set per provider (`<NAME>_TAGS`, `<NAME>_CONTEXT`). Every response includes the ranking and
   why providers were excluded.
@@ -152,6 +152,21 @@ about 48 answers this way at 2048 tokens). The evaluator therefore retries such 
 turns that off), counts the retry in calls and tokens, and the report shows, for every row, how many questions went unanswered
 and why, plus accuracy *when answered*. The same retry is available to API users as `"grow_on_truncation": true`.
 
+**Does review help or hurt?** For `verify`/`agents` each row records whether the *draft* was right before review. The report then
+says how many right drafts review overruled and how many wrong ones it repaired, split by evidence: the arithmetic checker
+(ground truth) versus reviewer opinion only. It warns when review made answers worse. `revise_when` (request field) and the
+modes `verify:agreement` and `verify:tool` restrict when a draft may be overruled: `agreement` needs the checker or two
+different reviewers to agree, `tool` only the checker. Concerns are still reported, just not acted on. Compare them in one run:
+`--modes verify,verify:agreement,verify:tool`.
+
+In the web page the *Review may overrule* selector sets this per request, and the workflow panel says when concerns were raised but the answer was left unchanged.
+
+**Independent judge.** `--max-providers 2` makes consensus/debate use two answerers, leaving a third provider free to judge a
+debate it did not take part in (the report shows `judge also wrote an answer in N`; with all providers answering, that is every time).
+
+**Which provider should I prefer?** The report ends with a suggested `MIE_PREFER=...` and `JUDGE_PROVIDER=...` from the single-provider
+results, and says when the top two are within each other's confidence interval.
+
 **Difficulty.** `--hard-level 2|3` uses longer numbers, strings and lists (level 1 is frozen: its questions are byte-identical
 across versions so old results stay comparable). Use it when the best provider already scores about 90%: a mode cannot show it
 helps if there is almost nothing left to fix.
@@ -175,7 +190,7 @@ results: treat differences of a few points as noise.
 - `POST /api/chat/stream`: same body, answered as server-sent events (see above)
 - `POST /api/chat` with `{prompt | messages, system?, mode: "single"|"multi"|"consensus"|"auto"|"verify"|"agents"|"debate",
   providers?, privacy?: "any"|"no-training", max_providers?, rounds? (1-3), max_calls? (2-20), temperature?, max_tokens?}`.
-  `grow_on_truncation: true` retries once with double the tokens when a model runs out before answering.
+  `grow_on_truncation: true` retries once with double the tokens when a model runs out before answering. `revise_when: "any"|"agreement"|"tool"` controls when verify/agents may overrule a draft.
   Response: `answer`, `results[]`, `routing`, `consensus` and `workflow` (stages, budget, warnings; when applicable), `calls`, `skipped`.
 
 If `APP_TOKEN` is set, send `Authorization: Bearer <token>`.

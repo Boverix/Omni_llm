@@ -40,7 +40,7 @@ async function streamChat(body){
 $("send").onclick=async()=>{
   const prompt=$("prompt").value.trim();if(!prompt)return;
   $("send").disabled=true;$("status").textContent="Working...";$("out").innerHTML="";$("final").innerHTML="";
-  const body={prompt,mode:$("mode").value,privacy:$("privacy").value,allow_sensitive:$("allowsens").checked,temperature:$("det").checked?0:undefined,providers:selected.size===allCount?undefined:[...selected]};
+  const body={prompt,mode:$("mode").value,privacy:$("privacy").value,allow_sensitive:$("allowsens").checked,revise_when:$("revise").value,temperature:$("det").checked?0:undefined,providers:selected.size===allCount?undefined:[...selected]};
   try{
     if($("live").checked){await streamChat(body)}
     else{
@@ -56,7 +56,7 @@ function renderWorkflow(w){
   if(!w)return "";
   let h=`<details open><summary>Workflow: ${esc(w.name)} · budget ${w.budget.used}/${w.budget.max_calls} calls${w.revised?" · <b>answer revised</b>":""}${w.converged?" · converged":""}${w.rounds_run!==undefined?" · "+w.rounds_run+" debate round(s)":""}</summary>`;
   h+="<ul>"+w.stages.map(s=>`<li><b>${esc(s.agent)}</b>${s.round!==null&&s.round!==undefined?" r"+s.round:""} → ${s.ok?esc(s.provider)+" <span class=meta>"+s.latency_ms+"ms</span>":'<span class=bad>'+esc(s.error||"failed")+'</span>'}${s.note?' <span class=warn>'+esc(s.note)+'</span>':''}</li>`).join("")+"</ul>";
-  if(w.revision_reasons&&w.revision_reasons.length)h+="<div><b>Why it was revised</b>"+li(w.revision_reasons)+"</div>";
+  if(w.revision_reasons&&w.revision_reasons.length)h+="<div><b>"+(w.revision_blocked?"Concerns raised (answer NOT changed: policy '"+esc(w.revise_policy)+"' needs more than one opinion)":"Why it was revised")+"</b>"+li(w.revision_reasons)+"</div>";
   if(w.tool_checks&&w.tool_checks.length)h+="<div><b>Arithmetic checks (deterministic)</b>"+li(w.tool_checks.map(c=>c.expression+" = "+c.computed+" vs claimed "+c.claimed+" → "+(c.match===true?"OK":c.match===false?"MISMATCH":"unverifiable")))+"</div>";
   if(w.open_issues&&w.open_issues.length)h+="<div><b>Open issues</b>"+li(w.open_issues)+"</div>";
   (w.warnings||[]).forEach(x=>h+=`<div class=warn>⚠ ${esc(x)}</div>`);
