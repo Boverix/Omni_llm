@@ -80,6 +80,20 @@ class ClassificationTests(unittest.TestCase):
         self.assertIsNotNone(self.kind(503, "x", {"retry-after": format_datetime(datetime.now(timezone.utc), usegmt=True)}).retry_after)
         self.assertEqual(self.kind(503, "overloaded", {"retry-after": "7"}).retry_after, 7.0)
 
+    def test_html_error_pages_are_summarised_not_echoed(self):
+        page = (b'<!doctype html><html lang="en"><head><title>HTTP Status 404 \xe2\x80\x93 Not Found</title>'
+                b'<style type="text/css">body {font-family:Tahoma,Arial,sans-serif;} h1 {color:white;}</style></head>'
+                b'<body><h1>HTTP Status 404 - Not Found</h1></body></html>')
+        e = _error_from_response(404, {}, page)
+        self.assertEqual(e.kind, "bad_request")
+        self.assertIn("web page instead of an API reply", str(e))
+        self.assertIn("Not Found", str(e))                        # the title is useful
+        self.assertNotIn("font-family", str(e))
+        self.assertNotIn("<", str(e))
+        self.assertEqual(_error_from_response(502, {}, b"<html><body>Bad gateway</body></html>").kind, "server")
+        self.assertEqual(_error_from_response(500, {}, b"plain text failure").kind, "server")
+        self.assertIn("plain text failure", str(_error_from_response(500, {}, b"plain text failure")))
+
     def test_non_json_bodies(self):
         self.assertEqual(_error_from_response(502, {}, b"<html>bad gateway</html>").kind, "server")
         self.assertEqual(_error_from_response(400, {}, b"\xff\xfe").kind, "bad_request")
@@ -183,6 +197,19 @@ class LocalProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(build_providers({"OLLAMA_MODEL": "m", "OLLAMA_BASE_URL": "http://box:11434/v1"})["ollama"].base_url,
                          "http://box:11434/v1")
 
+    def test_local_preset_on_another_machine_is_not_assumed_private(self):
+        lan = build_providers({"LLAMACPP_MODEL": "m", "LLAMACPP_BASE_URL": "http://192.168.1.150:8080/v1"})["llamacpp"]
+        self.assertEqual(lan.privacy, "unknown")
+        self.assertNotIn("local", lan.tags)
+        declared = build_providers({"LLAMACPP_MODEL": "m", "LLAMACPP_BASE_URL": "http://192.168.1.150:8080/v1",
+                                    "LLAMACPP_PRIVACY": "no-training"})["llamacpp"]
+        self.assertEqual(declared.privacy, "no-training")
+        for host in ("http://localhost:8080/v1", "http://127.0.0.1:9/v1", "http://[::1]:8080/v1"):
+            p = build_providers({"LLAMACPP_MODEL": "m", "LLAMACPP_BASE_URL": host})["llamacpp"]
+            self.assertEqual((p.privacy, "local" in p.tags), ("no-training", True), host)
+        r = ChatRequest(prompt="private", privacy="no-training")
+        self.assertIn("privacy", rank(classify(r), {"llamacpp": lan}, r).excluded["llamacpp"])
+
     async def test_no_authorization_header_without_key_and_header_with_key(self):
         up = FakeUpstream()
         self.addCleanup(up.close)
@@ -237,6 +264,30 @@ class SmokeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(r["chat_ok"])
             self.assertIn(word, r["hint"], status)
         self.assertNotIn("k", r["error"].replace("provider-side", "").replace("nope", "")[:0])   # no key in output
+
+    async def test_html_page_gets_a_specific_hint(self):
+        self.up.response = (404, {}, b"<!doctype html><html><head><title>HTTP Status 404 - Not Found</title></head></html>")
+        r = await smoke.check_provider(self.provider(), check_models=False)
+        self.assertIn("web page, not an API", r["hint"])
+        self.assertIn("GROQ_BASE_URL", r["hint"])
+        self.assertNotIn("<", r["error"])
+
+    async def test_url_in_model_name_is_flagged(self):
+        self.ok_reply()
+        r = await smoke.check_provider(self.provider(model="http://192.168.1.150:8080/v1"), check_models=False)
+        self.assertTrue(any("looks like a URL" in w and "GROQ_BASE_URL" in w for w in r["warnings"]))
+        r = await smoke.check_provider(self.provider(model="llama-3"), check_models=False)
+        self.assertFalse(any("URL" in w for w in r["warnings"]))
+
+    def test_smoke_main_suppresses_duplicate_log_lines_and_restores_level(self):
+        import logging
+        self.up.json(401, {"error": {"message": "bad"}})
+        env = {"MIE_ENV_FILE": "/nonexistent", "GROQ_API_KEY": "k", "GROQ_MODEL": "m", "GROQ_BASE_URL": self.up.url}
+        before = logging.getLogger("mie").level
+        with self.assertNoLogs("mie", level="WARNING"):
+            with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(io.StringIO()):
+                smoke.main(["--no-models"])
+        self.assertEqual(logging.getLogger("mie").level, before)
 
     async def test_unreachable_server(self):
         self.up.close()

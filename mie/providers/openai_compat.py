@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import socket
 import time
 import urllib.error
@@ -52,6 +53,8 @@ def _count(v) -> int | None:
     return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 10**12 else None
 
 
+HTML_START = re.compile(r"\s*<(!doctype|html|head|body)", re.I)
+HTML_MARK = "got a web page instead of an API reply"
 CONTEXT_HINTS = ("context length", "context_length", "context window", "maximum context", "prompt is too long",
                  "input is too long", "reduce the length", "exceeds the context", "exceed the context",
                  "too many tokens in", "maximum number of tokens allowed")
@@ -68,7 +71,12 @@ def _error_from_response(status: int, headers: dict, body: bytes) -> ProviderErr
         else:
             detail = str(err)
     except ValueError:
-        detail = body[:200].decode("utf-8", "replace")
+        text = body[:2000].decode("utf-8", "replace")
+        if HTML_START.match(text):   # a web page, not an API reply: something else is answering at this URL
+            title = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
+            detail = f"{HTML_MARK} ({re.sub(r'\s+', ' ', title.group(1)).strip()[:60]})" if title else HTML_MARK
+        else:
+            detail = text
     detail = detail[:200]
     haystack = f"{detail} {code}".lower()
     wait = retry_after_seconds(headers.get("retry-after"))

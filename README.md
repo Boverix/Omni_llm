@@ -40,6 +40,9 @@ Find valid model ids for your key: `GET /api/providers/<name>/models`. A provide
 - Per-provider health: circuit breaker, `Retry-After` cooldowns, local RPM guard, one bounded retry.
 - **Local models** (Ollama, LM Studio, llama.cpp): set `<NAME>_MODEL`, no key needed. They count as `no-training`
   providers, so `privacy: "no-training"` requests can use them; slower models get a 180 s default timeout.
+  If you point one at another machine (`<NAME>_BASE_URL=http://192.168.1.150:8080/v1`) it is no longer assumed private:
+  its privacy class becomes `unknown` until you declare `<NAME>_PRIVACY=no-training`, because the project cannot know
+  who controls that host.
 - Web UI at `/`: side-by-side responses, final answer, contradictions, uncertainties, routing details.
 - Persistence, daily quotas and a metrics dashboard (see below). Not implemented yet: caching, streaming.
 

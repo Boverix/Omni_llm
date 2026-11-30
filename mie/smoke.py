@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import os
 import sys
 
 from mie.calls import _call
 from mie.config import load_env_file
 from mie.providers.base import Provider
+from mie.providers.openai_compat import HTML_MARK
 from mie.providers.registry import build_providers
 from mie.schemas import ChatRequest
 
@@ -43,6 +45,9 @@ async def check_provider(p: Provider, timeout: float = 30.0, check_models: bool 
     out: dict = {"provider": p.name, "model": p.model, "models_listed": None, "chat_ok": False, "latency_ms": None,
                  "error_kind": None, "error": None, "hint": None, "usage_reported": False, "finish_reason": None,
                  "warnings": []}
+    if p.model.startswith(("http://", "https://")):
+        out["warnings"].append(f"the model name looks like a URL: did you put the address in {p.name.upper()}_MODEL? "
+                               f"It belongs in {p.name.upper()}_BASE_URL; the model is the name the server serves")
     if check_models:
         try:
             names = await p.list_models(timeout)
@@ -61,9 +66,13 @@ async def check_provider(p: Provider, timeout: float = 30.0, check_models: bool 
         if not out["usage_reported"]:
             out["warnings"].append("no token usage reported: token quotas will not be tracked for this provider")
     else:
+        hint = HINTS.get(res.error_kind, "unexpected failure")
+        if HTML_MARK in (res.error or ""):
+            hint = ("this URL answers with a web page, not an API: another server (a web server, a proxy, a router page) "
+                    "is listening there, or the base URL is wrong. Set <NAME>_BASE_URL to the exact http://HOST:PORT/v1 "
+                    "of your model server")
         out.update(error_kind=res.error_kind, error=(res.error or "")[:200],
-                   hint=HINTS.get(res.error_kind, "unexpected failure").replace("<NAME>", p.name.upper())
-                   .replace("<name>", p.name))
+                   hint=hint.replace("<NAME>", p.name.upper()).replace("<name>", p.name))
     return out
 
 
@@ -102,7 +111,13 @@ def main(argv: list[str] | None = None) -> int:
         return [await check_provider(p, a.timeout, not a.no_models) for p in chosen]   # sequential: gentle on limits
 
     print(f"Checking {len(chosen)} provider(s): up to 2 small requests each.")
-    results = asyncio.run(run())
+    pkg_logger = logging.getLogger("mie")
+    old_level = pkg_logger.level
+    pkg_logger.setLevel(logging.ERROR)   # the table below already reports every failure; skip the duplicate log lines
+    try:
+        results = asyncio.run(run())
+    finally:
+        pkg_logger.setLevel(old_level)
     print(format_report(results))
     return 0 if all(r["chat_ok"] for r in results) else 1
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 from mie.providers.base import Provider
 from mie.providers.openai_compat import OpenAICompatProvider
@@ -41,6 +42,9 @@ PRESETS: dict[str, Preset] = {p.name: p for p in [
 ]}
 
 
+LOOPBACK = ("localhost", "127.0.0.1", "::1")
+
+
 def _int(env, key: str) -> int | None:
     v = env.get(key, "").strip()
     return int(v) if v.isdigit() and int(v) > 0 else None
@@ -69,13 +73,20 @@ def build_providers(env: dict[str, str] | None = None) -> dict[str, Provider]:
                 continue
             base = base.replace("{CLOUDFLARE_ACCOUNT_ID}", acct)
         base = env.get(f"{name.upper()}_BASE_URL", base)
+        privacy, tags = env.get(f"{name.upper()}_PRIVACY", preset.privacy), set(preset.tags)
+        if not preset.needs_key and (urlparse(base).hostname or "") not in LOOPBACK:
+            # The preset promises "prompts never leave this machine". Pointed at another host (even on your LAN)
+            # that is no longer something we can know, so it must be declared: <NAME>_PRIVACY=no-training.
+            tags.discard("local")
+            if f"{name.upper()}_PRIVACY" not in env:
+                privacy = "unknown"
         rpm = env.get(f"{name.upper()}_RPM", "").strip()
         out[name] = OpenAICompatProvider(
             name, base, key, model,
-            privacy=env.get(f"{name.upper()}_PRIVACY", preset.privacy),
+            privacy=privacy,
             rpm_limit=int(rpm) if rpm.isdigit() else None,
             rpd_limit=_int(env, f"{name.upper()}_RPD"), tpd_limit=_int(env, f"{name.upper()}_TPD"),
-            tags=frozenset(preset.tags) | frozenset(t.strip().lower() for t in env.get(f"{name.upper()}_TAGS", "").split(",") if t.strip()),
+            tags=frozenset(tags) | frozenset(t.strip().lower() for t in env.get(f"{name.upper()}_TAGS", "").split(",") if t.strip()),
             timeout=_float(env, f"{name.upper()}_TIMEOUT") or preset.timeout,
             context_tokens=int(ctx) if (ctx := env.get(f"{name.upper()}_CONTEXT", "").strip()).isdigit() else None,
         )
