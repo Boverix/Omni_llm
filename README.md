@@ -8,7 +8,7 @@ Personal, self-hosted tool that sends prompts to several free-tier LLM providers
 > training - do not send sensitive data.
 
 ## Run
-Requires Python 3.11+.
+Requires Python 3.10 or newer (the test suite runs on 3.10, 3.11, 3.12 and 3.13).
 ```bash
 cp .env.example .env              # add API keys + model ids
 python -m mie                     # http://127.0.0.1:8000

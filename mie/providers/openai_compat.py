@@ -74,7 +74,8 @@ def _error_from_response(status: int, headers: dict, body: bytes) -> ProviderErr
         text = body[:2000].decode("utf-8", "replace")
         if HTML_START.match(text):   # a web page, not an API reply: something else is answering at this URL
             title = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
-            detail = f"{HTML_MARK} ({re.sub(r'\s+', ' ', title.group(1)).strip()[:60]})" if title else HTML_MARK
+            page_title = re.sub(r"\s+", " ", title.group(1)).strip()[:60] if title else ""
+            detail = f"{HTML_MARK} ({page_title})" if page_title else HTML_MARK
         else:
             detail = text
     detail = detail[:200]

@@ -1,11 +1,12 @@
 # MIE - project conventions
 
-- **Python standard library only** (3.11+). Do not add third-party packages, Docker or Node.js.
+- **Python standard library only**, supporting Python 3.10+ (develop on anything newer, but never use 3.11+ APIs or 3.12+ f-string forms; `tests/test_compat.py` enforces the latter). Do not add third-party packages, Docker or Node.js.
 - Never hardcode model ids; they come from env (`<NAME>_MODEL`). Do not invent endpoints or free-tier limits -
   verify against current provider docs and say when something is unverified.
 - Providers stay interchangeable: new ones are a `Preset` in `mie/providers/registry.py` plus tests.
 - Never log prompts, responses or keys. Errors must not contain the API key.
 - Retries bounded (1) and only for transient errors; 429/auth trigger cooldown, not retry.
+- Before pushing run the suite on the oldest version too: `uv python install 3.10 && $(uv python find 3.10) -m unittest discover -s tests -t .`
 - Tests: `python -m unittest discover -s tests -t .` - all HTTP goes to a local fake server (`tests/helpers.py`).
 - Single-user personal tool; no multi-tenant auth. Persistence, when needed: `sqlite3`.
 - Skill: `.claude/skills/analista-programmatore-mie` describes the workflow for changes here.
