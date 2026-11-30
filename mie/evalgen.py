@@ -6,6 +6,7 @@ calendar maths, modular arithmetic) while the correct answer is exact and checka
 """
 from __future__ import annotations
 
+import itertools
 import math
 import random
 import re
@@ -114,7 +115,118 @@ def _median(r):
     return f"What is the median of these numbers: {', '.join(map(str, nums))}?", sorted(nums)[4], "int"
 
 
-GENERATORS = [_mul, _chain, _mod, _bigmod, _weekday, _datediff, _letters, _reverse, _gcd, _factor, _binary, _hex, _median]
+# ---- non-arithmetic tasks: the verification agent's calculator gives it no edge here -------------------------------
+
+def _run_snippet(src: str) -> str:
+    """Run one of OUR OWN fixed code templates (never model output) with a minimal builtin set and return what it prints."""
+    out: list[str] = []
+    safe = {"print": lambda *a: out.append(" ".join(map(str, a))), "range": range, "len": len, "sum": sum, "max": max, "min": min,
+            "sorted": sorted, "str": str, "int": int, "list": list, "dict": dict, "enumerate": enumerate}
+    exec(compile(src, "<snippet>", "exec"), {"__builtins__": safe})
+    return "\n".join(out)
+
+
+def _trace(r):
+    kind = r.randrange(6)
+    if kind == 0:
+        nums, k, m = [r.randint(2, 40) for _ in range(7)], r.randint(2, 5), r.choice([2, 3, 4])
+        src = f"nums = {nums}\nout = [n * {k} for n in nums if n % {m} != 0]\nprint(sum(out))"
+    elif kind == 1:
+        src = (f"n = {r.randint(7, 60)}\nsteps = 0\nwhile n != 1:\n    n = n // 2 if n % 2 == 0 else 3 * n + 1\n"
+               "    steps += 1\nprint(steps)")
+    elif kind == 2:
+        s = _gibberish(r, 5)
+        src = f's = "{s}"\nt = s[{r.randint(0, 2)}::{r.randint(2, 3)}] + s[::{r.choice([4, 5])}]\nprint(t.upper())'
+    elif kind == 3:
+        words = " ".join(r.choice(["red", "blue", "green", "pink", "gold"]) for _ in range(r.randint(9, 13)))
+        src = (f'words = "{words}"\ncounts = {{}}\nfor w in words.split():\n    counts[w] = counts.get(w, 0) + 1\n'
+               "print(max(counts.values()))")
+    elif kind == 4:
+        src = f"def f(n):\n    if n <= 1:\n        return n\n    return f(n - 1) + f(n - 2) + {r.randint(1, 3)}\nprint(f({r.randint(7, 12)}))"
+    else:
+        a, b, m = r.randint(5, 9), r.randint(8, 14), r.choice([2, 3, 4, 5])
+        src = (f"count = 0\nfor i in range({a}):\n    for j in range(i, {b}):\n        if (i + j) % {m} == 0:\n"
+               "            count += 1\nprint(count)")
+    answer = _run_snippet(src)
+    text = f"What does this Python program print? Answer with the exact output only.\n```python\n{src}\n```"
+    is_int = answer.lstrip("-").isdigit()
+    return text, (int(answer) if is_int else answer), ("int" if is_int else "word")
+
+
+NAMES = ["Ada", "Ben", "Cleo", "Dev", "Eli"]
+ORDINALS = ["first", "second", "third", "fourth", "fifth"]
+
+
+def _statements(order: list[str], r: random.Random) -> list[tuple[str, str]]:
+    """True statements about a finishing order, as (text, kind). Pairwise ones first, exact positions only as a last resort."""
+    pos = {n: i for i, n in enumerate(order)}
+    pool = []
+    for x, y in itertools.permutations(order, 2):
+        if pos[x] < pos[y]:
+            pool.append((f"{x} finished before {y}.", "before"))
+        if pos[y] == pos[x] + 1:
+            pool.append((f"{x} finished immediately before {y}.", "imm"))
+    pool += [(f"{x} did not finish last.", "notlast") for x in order if pos[x] != len(order) - 1]
+    pool += [(f"{x} did not finish first.", "notfirst") for x in order if pos[x] != 0]
+    r.shuffle(pool)
+    return pool + [(f"{x} finished in position {pos[x] + 1}.", "pos") for x in order]
+
+
+def _solutions(names: list[str], statements: list[str]) -> list[tuple[str, ...]]:
+    """Brute-force every finishing order consistent with the statements (parsed back from their text)."""
+    found = []
+    for order in itertools.permutations(names):
+        pos = {n: i for i, n in enumerate(order)}
+        ok = True
+        for st in statements:
+            if m := re.fullmatch(r"(\w+) finished before (\w+)\.", st):
+                ok = pos[m[1]] < pos[m[2]]
+            elif m := re.fullmatch(r"(\w+) finished immediately before (\w+)\.", st):
+                ok = pos[m[2]] == pos[m[1]] + 1
+            elif m := re.fullmatch(r"(\w+) did not finish last\.", st):
+                ok = pos[m[1]] != len(names) - 1
+            elif m := re.fullmatch(r"(\w+) did not finish first\.", st):
+                ok = pos[m[1]] != 0
+            elif m := re.fullmatch(r"(\w+) finished in position (\d)\.", st):
+                ok = pos[m[1]] == int(m[2]) - 1
+            if not ok:
+                break
+        if ok:
+            found.append(order)
+    return found
+
+
+def _race(r):
+    n = r.choice([4, 5])
+    order = r.sample(NAMES[:n] if n < 5 else NAMES, n)
+    chosen: list[str] = []
+    for text, _ in _statements(order, r):
+        chosen.append(text)
+        if len(_solutions(sorted(order), chosen)) == 1:       # the clues now pin down exactly one finishing order
+            break
+    k = r.randrange(n)
+    clues = " ".join(chosen)
+    return (f"{n} runners ({', '.join(sorted(order))}) ran a race with no ties. {clues} Who finished {ORDINALS[k]}? Answer with the name only.",
+            order[k], "word")
+
+
+def _words(r):
+    words = []
+    while len(words) < 7:
+        w = _gibberish(r, r.randint(2, 4))
+        if w not in words:
+            words.append(w)
+    if r.random() < 0.5:
+        k = r.randrange(1, 6)
+        return (f"Sort these words alphabetically: {', '.join(words)}. What is word number {k + 1} in the sorted list "
+                "(counting from 1)? Answer with the word only."), sorted(words)[k], "word"
+    letter = r.choice("aeiou")
+    return (f"How many of these words contain the letter '{letter}' at least twice: {', '.join(words)}? Answer with a number only.",
+            sum(w.count(letter) >= 2 for w in words), "int")
+
+
+GENERATORS = [_mul, _chain, _mod, _bigmod, _weekday, _datediff, _letters, _reverse, _gcd, _factor, _binary, _hex, _median,
+              _trace, _race, _words]
 
 
 def generate(n: int, seed: int = 1) -> list[dict]:

@@ -194,10 +194,32 @@ def _debate_messages(base: list[Message], label: str, others: dict[str, str]) ->
     return [Message("system", sys), Message("user", "\n\n".join(parts))]
 
 
+async def _debate_round(run: Run, active: list[Provider], current: dict[str, str], rnd: int) -> dict[str, bool]:
+    """One round: every debater sees the others' latest answers (anonymised) and answers again. Updates `current`;
+    returns who changed position (a position counts as changed when it is less than 80% similar to the previous one)."""
+    label = {p.name: f"D{i}" for i, p in enumerate(active, 1)}
+    spec = AGENTS["reasoning"]
+    replies = await asyncio.gather(*(run.call(
+        spec, _debate_messages(run.req.to_messages(), label[p.name],
+                               {label[o.name]: current[o.name] for o in active if o.name != p.name}),
+        provider=p, round_=rnd) for p in active))
+    changed: dict[str, bool] = {}
+    for p, (_stage, res) in zip(active, replies):
+        if not res:
+            continue
+        new = _position(res.text)
+        changed[p.name] = cons.similarity(current[p.name], new) < 0.8
+        current[p.name] = new
+    return changed
+
+
+def _snapshot(current: dict[str, str]) -> dict[str, str]:
+    return {name: text[:300] for name, text in current.items()}
+
+
 async def run_debate(run: Run, rng: random.Random | None = None) -> ChatResponse:
     req = run.req
-    k = max(2, min(req.max_providers or 3, 4))
-    debaters = run.ranked[:k]
+    debaters = run.ranked[:max(2, min(req.max_providers or 3, 4))]
     report: dict = {"name": "debate", "debaters": [p.name for p in debaters], "rounds_run": 0, "converged": False,
                     "positions": [], "caveat": "A debate between models that share training data can reinforce a shared error."}
     if len(debaters) < 2:
@@ -206,8 +228,8 @@ async def run_debate(run: Run, rng: random.Random | None = None) -> ChatResponse
 
     spec = AGENTS["reasoning"]
     first = await asyncio.gather(*(run.call(spec, draft_messages(spec, req.to_messages()), provider=p, round_=0) for p in debaters))
-    current: dict[str, str] = {p.name: res.text for p, (st, res) in zip(debaters, first) if res}
-    report["positions"].append({"round": 0, "positions": {n: t[:300] for n, t in current.items()}})
+    current: dict[str, str] = {p.name: res.text for p, (_stage, res) in zip(debaters, first) if res}
+    report["positions"].append({"round": 0, "positions": _snapshot(current)})
 
     for rnd in range(1, req.rounds + 1):
         active = [p for p in debaters if p.name in current]
@@ -215,22 +237,9 @@ async def run_debate(run: Run, rng: random.Random | None = None) -> ChatResponse
             if len(active) >= 2:
                 run.warnings.append(f"stopped before round {rnd}: call budget reserved for the judge")
             break
-        label = {p.name: f"D{i}" for i, p in enumerate(active, 1)}
-        deb = AGENTS["reasoning"]
-        replies = await asyncio.gather(*(run.call(
-            deb, _debate_messages(req.to_messages(), label[p.name],
-                                  {label[o.name]: current[o.name] for o in active if o.name != p.name}),
-            provider=p, round_=rnd) for p in active))
-        changed = {}
-        for p, (st, res) in zip(active, replies):
-            if not res:
-                continue
-            new = _position(res.text)
-            changed[p.name] = cons.similarity(current[p.name], new) < 0.8
-            current[p.name] = new
+        changed = await _debate_round(run, active, current, rnd)
         report["rounds_run"] = rnd
-        report["positions"].append({"round": rnd, "changed": changed,
-                                    "positions": {n: t[:300] for n, t in current.items()}})
+        report["positions"].append({"round": rnd, "changed": changed, "positions": _snapshot(current)})
         if not any(changed.values()):
             report["converged"] = True  # nobody moved: another round would just burn quota
             break

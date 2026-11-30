@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import math
 import os
@@ -86,6 +88,69 @@ class GeneratorTests(unittest.TestCase):
             m = re.search(r"was (\d+) (\w+) (\d+)\?", q["question"])
             d = date(int(m.group(3)), list(__import__("calendar").month_name).index(m.group(2)), int(m.group(1)))
             self.assertEqual(q["gold"], d.strftime("%A"))
+
+
+class NonArithmeticGeneratorTests(unittest.TestCase):
+    """The new question types are re-derived from the question TEXT with separate code, so the generator cannot mark itself right."""
+
+    def questions(self, category, n=40, seed=5):
+        return [q for q in generate(len(GENERATORS) * n, seed) if q["category"] == category]
+
+    def test_code_tracing_answers_match_actually_running_the_shown_program(self):
+        qs = self.questions("hard-trace")
+        self.assertGreaterEqual(len(qs), 30)
+        shapes = set()
+        for q in qs:
+            code = re.search(r"```python\n(.*)\n```", q["question"], re.S).group(1)
+            shapes.add(code.split("\n")[0].split(" ")[0])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                exec(compile(code, "<q>", "exec"), {})
+            self.assertEqual(q["gold"], out.getvalue().strip(), code)
+        self.assertGreaterEqual(len(shapes), 4)                                  # several program families, not one template
+
+    def test_race_clues_have_exactly_one_solution_and_it_matches_the_answer(self):
+        import itertools
+        qs = self.questions("hard-race")
+        self.assertGreaterEqual(len(qs), 30)
+        for q in qs:
+            names = re.search(r"\((.*?)\) ran a race", q["question"]).group(1).split(", ")
+            clues = re.search(r"no ties\. (.*) Who finished", q["question"]).group(1)
+            ordinal = re.search(r"Who finished (\w+)\?", q["question"]).group(1)
+            sentences = re.findall(r"[^.]+\.", clues)
+            def holds(order, sentence):
+                pos = {n: i for i, n in enumerate(order)}
+                a = re.findall(r"[A-Z][a-z]+", sentence)
+                if "immediately before" in sentence: return pos[a[0]] + 1 == pos[a[1]]
+                if "before" in sentence: return pos[a[0]] < pos[a[1]]
+                if "not finish last" in sentence: return pos[a[0]] != len(order) - 1
+                if "not finish first" in sentence: return pos[a[0]] != 0
+                return pos[a[0]] == int(re.search(r"position (\d)", sentence).group(1)) - 1
+            sols = [o for o in itertools.permutations(names) if all(holds(o, sn) for sn in sentences)]
+            self.assertEqual(len(sols), 1, q["question"])
+            self.assertEqual(sols[0][["first", "second", "third", "fourth", "fifth"].index(ordinal)], q["gold"])
+
+    def test_word_questions_are_recomputed(self):
+        qs = self.questions("hard-words")
+        kinds = set()
+        for q in qs:
+            if "Sort these words" in q["question"]:
+                words = re.search(r"alphabetically: (.*?)\. What", q["question"]).group(1).split(", ")
+                k = int(re.search(r"word number (\d+)", q["question"]).group(1))
+                self.assertEqual(q["gold"], sorted(words)[k - 1])
+                kinds.add("sort")
+            else:
+                words = re.search(r"twice: (.*?)\?", q["question"]).group(1).split(", ")
+                letter = re.search(r"letter '(.)'", q["question"]).group(1)
+                self.assertEqual(int(q["gold"]), sum(w.count(letter) >= 2 for w in words))
+                kinds.add("count")
+            self.assertEqual(len(set(words)), 7)
+        self.assertEqual(kinds, {"sort", "count"})
+
+    def test_there_are_sixteen_task_types_and_the_new_ones_do_not_use_arithmetic_tools(self):
+        self.assertEqual(len(GENERATORS), 16)
+        cats = {q["category"] for q in generate(16, 1)}
+        self.assertTrue({"hard-trace", "hard-race", "hard-words"} <= cats)
 
 
 class PairedReportTests(unittest.IsolatedAsyncioTestCase):

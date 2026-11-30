@@ -85,31 +85,39 @@ async def check_provider(p: Provider, timeout: float = 30.0, check_models: bool 
         p.timeout = saved
 
 
-async def _check(p: Provider, timeout: float, check_models: bool) -> dict:
-    out: dict = {"provider": p.name, "model": p.model, "models_listed": None, "chat_ok": False, "latency_ms": None,
-                 "error_kind": None, "error": None, "hint": None, "suggested_model": None, "usage_reported": False, "finish_reason": None,
-                 "warnings": []}
+def _name_warnings(p: Provider) -> list[str]:
+    """Mistakes that show up in the MODEL setting itself."""
+    n = p.name.upper()
+    out = []
     if p.model.startswith(("http://", "https://")):
-        out["warnings"].append(f"the model name looks like a URL: did you put the address in {p.name.upper()}_MODEL? "
-                               f"It belongs in {p.name.upper()}_BASE_URL; the model is the name the server serves")
+        out.append(f"the model name looks like a URL: did you put the address in {n}_MODEL? "
+                   f"It belongs in {n}_BASE_URL; the model is the name the server serves")
     if any(c.isspace() for c in p.model):
-        out["warnings"].append(f"the model name contains whitespace: check {p.name.upper()}_MODEL in .env "
-                               "(a trailing '# comment' or stray text?)")
-    if check_models:
-        try:
-            names = await list_models_tracked(p, timeout)
-            status, listed_id = match_model(names, p.model)
-            out["models_listed"] = status in ("exact", "equivalent")
-            if status == "needs_full_id":
-                out["suggested_model"] = listed_id
-                out["warnings"].append(f"the provider lists this model as '{listed_id}': set {p.name.upper()}_MODEL to "
-                                       "exactly that (APIs with vendor prefixes reject the bare name)")
-            elif status == "missing":
-                shown = ", ".join(names[:5]) + (f" (+{len(names) - 5} more)" if len(names) > 5 else "")
-                out["warnings"].append(f"configured model is not in the provider's model list; it offers: {shown or 'nothing'}"
-                                       + ("  (a local server with a single model usually ignores the name)" if len(names) == 1 else ""))
-        except Exception as e:                      # a missing /models endpoint is common and not fatal
-            out["warnings"].append(f"model list unavailable ({getattr(e, 'kind', type(e).__name__)})")
+        out.append(f"the model name contains whitespace: check {n}_MODEL in .env (a trailing '# comment' or stray text?)")
+    return out
+
+
+async def _check_models(p: Provider, timeout: float, out: dict) -> None:
+    n = p.name.upper()
+    try:
+        names = await list_models_tracked(p, timeout)
+    except Exception as e:                      # a missing /models endpoint is common and not fatal
+        out["warnings"].append(f"model list unavailable ({getattr(e, 'kind', type(e).__name__)})")
+        return
+    status, listed_id = match_model(names, p.model)
+    out["models_listed"] = status in ("exact", "equivalent")
+    if status == "needs_full_id":
+        out["suggested_model"] = listed_id
+        out["warnings"].append(f"the provider lists this model as '{listed_id}': set {n}_MODEL to exactly that "
+                               "(APIs with vendor prefixes reject the bare name)")
+    elif status == "missing":
+        shown = ", ".join(names[:5]) + (f" (+{len(names) - 5} more)" if len(names) > 5 else "")
+        out["warnings"].append(f"configured model is not in the provider's model list; it offers: {shown or 'nothing'}"
+                               + ("  (a local server with a single model usually ignores the name)" if len(names) == 1 else ""))
+
+
+async def _check_chat(p: Provider, timeout: float, out: dict):
+    """One tiny completion. Fills `out` and returns the raw result."""
     req = ChatRequest(prompt=PROMPT, temperature=0.0, max_tokens=64)   # room for models that think first
     started = time.monotonic()
     res = await _call(p, req, timeout, retries=0)
@@ -128,21 +136,35 @@ async def _check(p: Provider, timeout: float, check_models: bool) -> dict:
             out["warnings"].append("reply did not contain 'OK' (model may ignore instructions)")
         if not out["usage_reported"]:
             out["warnings"].append("no token usage reported: token quotas will not be tracked for this provider")
+    return res
+
+
+def _explain_failure(p: Provider, res, out: dict) -> None:
+    hint = HINTS.get(res.error_kind, "unexpected failure")
+    if HTML_MARK in (res.error or ""):
+        hint = ("this URL answers with a web page, not an API: another server (a web server, a proxy, a router page) "
+                "is listening there, or the base URL is wrong. Set <NAME>_BASE_URL to the exact http://HOST:PORT/v1 "
+                "of your model server")
+    if out.get("suggested_model") and res.error_kind == "bad_request":
+        hint = (f"the model id is wrong: the provider lists it as '{out['suggested_model']}'. "
+                f"Set <NAME>_MODEL to exactly that")
+    out.update(error_kind=res.error_kind, error=(res.error or "")[:200],
+               hint=hint.replace("<NAME>", p.name.upper()).replace("<name>", p.name))
+
+
+async def _check(p: Provider, timeout: float, check_models: bool) -> dict:
+    out: dict = {"provider": p.name, "model": p.model, "models_listed": None, "chat_ok": False, "latency_ms": None,
+                 "error_kind": None, "error": None, "hint": None, "suggested_model": None, "usage_reported": False,
+                 "finish_reason": None, "warnings": _name_warnings(p)}
+    if check_models:
+        await _check_models(p, timeout, out)
+    res = await _check_chat(p, timeout, out)
     if out["chat_ok"] and (out["latency_ms"] or 0) > SLOW_MS:
         out["warnings"].append(f"slow: {out['latency_ms'] / 1000:.0f} s for a one-word reply. Multi-step modes (consensus, "
                                "verify, debate) will take minutes with this provider; prefer it for single/multi, keep "
                                f"it out of the judge role (JUDGE_PROVIDER=...) and raise {p.name.upper()}_TIMEOUT if needed")
     if not out["chat_ok"]:
-        hint = HINTS.get(res.error_kind, "unexpected failure")
-        if HTML_MARK in (res.error or ""):
-            hint = ("this URL answers with a web page, not an API: another server (a web server, a proxy, a router page) "
-                    "is listening there, or the base URL is wrong. Set <NAME>_BASE_URL to the exact http://HOST:PORT/v1 "
-                    "of your model server")
-        if out.get("suggested_model") and res.error_kind == "bad_request":
-            hint = (f"the model id is wrong: the provider lists it as '{out['suggested_model']}'. "
-                    f"Set <NAME>_MODEL to exactly that")
-        out.update(error_kind=res.error_kind, error=(res.error or "")[:200],
-                   hint=hint.replace("<NAME>", p.name.upper()).replace("<name>", p.name))
+        _explain_failure(p, res, out)
     return out
 
 

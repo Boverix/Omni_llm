@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, urlparse
 from mie.calls import REQUEST_ID, list_models_tracked
 from mie.orchestrator import run_chat
 from mie.providers.base import Provider, ProviderError
-from mie.schemas import ChatRequest, ValidationError
+from mie.schemas import ChatRequest, ChatResponse, ValidationError
 from mie.security import Security
 from mie.telemetry import Telemetry
 
@@ -216,10 +216,20 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(404, "not found")
         if not self._gate(path, needs_auth=True, chat=path == "/api/chat"):
             return
+        raw = self._read_body()
+        if raw is None:
+            return
+        if path == "/api/purge":
+            return self._purge(raw)
+        self._chat(raw)
+
+    def _read_body(self) -> bytes | None:
+        """Read the request body (bounded). Sends the error response itself and returns None when it cannot."""
         try:
             length = int(self.headers.get("Content-Length", ""))
         except ValueError:
-            return self._error(411, "Content-Length required")
+            self._error(411, "Content-Length required")
+            return None
         if not 0 < length <= MAX_BODY:
             self.close_connection = True
             remaining = min(length, 4 * MAX_BODY)  # drain a bounded amount so the client can read our 413
@@ -228,34 +238,54 @@ class Handler(BaseHTTPRequestHandler):
                 if not chunk:
                     break
                 remaining -= len(chunk)
-            return self._error(413, "body too large or empty")
+            self._error(413, "body too large or empty")
+            return None
         self.connection.settimeout(self.BODY_TIMEOUT)
-        raw = self.rfile.read(length)
-        if path == "/api/purge":
-            return self._purge(raw)
+        return self.rfile.read(length)
+
+    def _parse_chat(self, raw: bytes) -> tuple[ChatRequest, list[dict], int] | None:
+        """Validate the body and screen it for secrets. Returns (request, findings, masked count) or None after an error reply."""
         try:
             req = ChatRequest.from_json(json.loads(raw))
         except (ValueError, UnicodeDecodeError, RecursionError) as e:  # JSONDecodeError and ValidationError are ValueErrors
-            return self._error(422, str(e) if isinstance(e, ValidationError) else "invalid JSON")
+            self._error(422, str(e) if isinstance(e, ValidationError) else "invalid JSON")
+            return None
         if not self.server.providers:
-            return self._error(503, "no providers configured - see .env.example")
-
+            self._error(503, "no providers configured - see .env.example")
+            return None
         sec = self.server.security
         findings, masked = sec.check_request(req)
         if findings and sec.sensitive_mode == "block":
-            return self._error(422, "request contains what looks like secrets or card numbers; nothing was sent to any "
-                                    "provider. Remove them, or resend with \"allow_sensitive\": true if this is intended.",
-                               findings=findings)
+            self._error(422, "request contains what looks like secrets or card numbers; nothing was sent to any "
+                             "provider. Remove them, or resend with \"allow_sensitive\": true if this is intended.",
+                        findings=findings)
+            return None
+        return req, findings, masked
+
+    def _run_chat(self, req: ChatRequest) -> tuple[ChatResponse, str, int] | None:
+        """Run the request under the concurrency cap. Returns (response, request id, milliseconds) or None after a 503."""
+        sec = self.server.security
         if not sec.slots.acquire(blocking=False):
-            return self._retry(503, "too many concurrent requests", 1)
+            self._retry(503, "too many concurrent requests", 1)
+            return None
         try:
             rid = uuid.uuid4().hex[:12]
             REQUEST_ID.set(rid)
             start = time.monotonic()
             resp = asyncio.run(run_chat(req, self.server.providers))
-            ms = int((time.monotonic() - start) * 1000)
+            return resp, rid, int((time.monotonic() - start) * 1000)
         finally:
             sec.slots.release()
+
+    def _chat(self, raw: bytes) -> None:
+        parsed = self._parse_chat(raw)
+        if parsed is None:
+            return
+        req, findings, masked = parsed
+        ran = self._run_chat(req)
+        if ran is None:
+            return
+        resp, rid, ms = ran
         if self.server.telemetry:
             try:
                 self.server.telemetry.record_run(req, resp, rid, ms)
