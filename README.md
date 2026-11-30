@@ -80,7 +80,8 @@ Endpoints, model ids and response formats change, and none of them is verified b
 It makes at most 2 small requests per provider (a model-list call and one tiny completion), confirms the configured
 model exists (and tells you the exact listed id when a vendor prefix such as `openai/` is missing), checks that token usage is reported (quota tracking needs it) and, on failure, prints the error kind
 with a concrete fix (wrong key, wrong base URL or model id, rate limit, unreachable server ...). Exit code 0 means every
-provider answered. `MIE_LIVE_SMOKE=1 python -m unittest tests.test_resilience.LiveSmokeTests` runs the same check as
+provider answered. `python -m mie.smoke --list <provider> [--filter free]` prints the exact model ids a provider offers
+(on OpenRouter, free models usually end in `:free`); `--timeout N` overrides each provider's own timeout. `MIE_LIVE_SMOKE=1 python -m unittest tests.test_resilience.LiveSmokeTests` runs the same check as
 an opt-in test; the normal suite never touches the network.
 
 ### Slow or reasoning local models
@@ -120,10 +121,12 @@ Everything uses `sqlite3` from the standard library (`MIE_DB`, default `mie.db`,
 - Not done: learning limits from `x-ratelimit-*` headers (provider formats are unverified), conversation threading.
 
 ## Evaluate before trusting it
-`python -m mie.evaluate --limit 20 --modes consensus,auto,verify,debate` runs 52 objectively checkable questions
+`python -m mie.evaluate --providers gemini,groq --limit 15 --modes consensus,verify --max-tokens 1024 --delay 3` runs 52 objectively checkable questions
 (`eval/questions.jsonl`) through every configured provider alone and through each mode, then prints accuracy,
 latency and provider calls, so you can see whether consensus actually beats your best single provider.
-It uses real quota (it prints an estimate and asks first). Small models and a small question set give noisy
+It uses real quota (it prints an estimate and asks first). Before the run it sends one tiny request to each provider and
+skips the ones that would waste it (bad key, no credits, wrong model id, or slower than 25 s); `--providers` picks a subset,
+`--no-preflight` skips the check, and `--max-tokens` raises the reply budget for reasoning models. Small models and a small question set give noisy
 results: treat differences of a few points as noise.
 
 ## API

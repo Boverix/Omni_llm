@@ -24,10 +24,13 @@ from mie.schemas import ChatRequest
 HINTS = {
     "auth": "key rejected (401): check <NAME>_API_KEY",
     "permission": "key valid but no access (403): check model access, region or account tier",
-    "billing": "provider wants payment or credits (402)",
+    "billing": ("provider wants payment or credits (402): this model or account is not covered by the free tier. Pick a "
+                "free model: python -m mie.smoke --list <name> --filter free (OpenRouter's free ids usually end in ':free')"),
     "bad_request": "HTTP 400/404: check <NAME>_BASE_URL and <NAME>_MODEL (GET /api/providers/<name>/models lists valid ids)",
     "rate_limit": "rate or quota limit hit: wait, or lower usage",
-    "timeout": "no answer in time: provider slow or unreachable, or raise <NAME>_TIMEOUT",
+    "timeout": ("no answer in time: provider slow or unreachable, or raise <NAME>_TIMEOUT. If this is your own model server it "
+                "may still be busy with earlier requests (a client that gives up does not always stop it): check its "
+                "console, restart it, and serve one request at a time"),
     "network": "cannot connect: check the URL, your network or proxy allow-list (or that a local server is running)",
     "server": "provider-side error or an empty/malformed reply: retry later; if it persists, check the model id",
     "overloaded": "provider is overloaded: retry later",
@@ -69,7 +72,18 @@ def match_model(names: list[str], model: str) -> tuple[str, str | None]:
     return "missing", None
 
 
-async def check_provider(p: Provider, timeout: float = 30.0, check_models: bool = True) -> dict:
+async def check_provider(p: Provider, timeout: float = 30.0, check_models: bool = True, force_timeout: bool = False) -> dict:
+    """Check one provider. `force_timeout` makes `timeout` win over the provider's own (longer) default."""
+    saved = p.timeout
+    if force_timeout:
+        p.timeout = timeout
+    try:
+        return await _check(p, timeout, check_models)
+    finally:
+        p.timeout = saved
+
+
+async def _check(p: Provider, timeout: float, check_models: bool) -> dict:
     out: dict = {"provider": p.name, "model": p.model, "models_listed": None, "chat_ok": False, "latency_ms": None,
                  "error_kind": None, "error": None, "hint": None, "suggested_model": None, "usage_reported": False, "finish_reason": None,
                  "warnings": []}
@@ -147,10 +161,25 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--providers", default="", help="comma list; default: all configured")
     ap.add_argument("--no-models", action="store_true", help="skip the model-list request")
-    ap.add_argument("--timeout", type=float, default=30.0)
+    ap.add_argument("--timeout", type=float, default=None, help="seconds per request, overriding each provider's own timeout")
+    ap.add_argument("--list", metavar="PROVIDER", help="print the model ids this provider offers, then exit")
+    ap.add_argument("--filter", default="", help="with --list: only ids containing this text (case-insensitive)")
     a = ap.parse_args(argv)
     load_env_file(os.environ.get("MIE_ENV_FILE", ".env"))
     providers = build_providers()
+    if a.list:
+        if a.list not in providers:
+            print(f"Not configured: {a.list}", file=sys.stderr)
+            return 2
+        try:
+            names = asyncio.run(providers[a.list].list_models(a.timeout or 30.0))
+        except Exception as e:
+            print(f"Could not list models: {getattr(e, 'kind', type(e).__name__)}: {e}", file=sys.stderr)
+            return 1
+        shown = [n for n in names if a.filter.lower() in n.lower()]
+        print("\n".join(shown[:200]) + (f"\n... and {len(shown) - 200} more (use --filter)" if len(shown) > 200 else ""))
+        print(f"# {len(shown)} of {len(names)} models; set {a.list.upper()}_MODEL to one of them exactly", file=sys.stderr)
+        return 0
     wanted = [n for n in a.providers.split(",") if n]
     unknown = [n for n in wanted if n not in providers]
     if unknown:
@@ -162,7 +191,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     async def run() -> list[dict]:
-        return [await check_provider(p, a.timeout, not a.no_models) for p in chosen]   # sequential: gentle on limits
+        return [await check_provider(p, a.timeout or 30.0, not a.no_models, force_timeout=a.timeout is not None)
+                for p in chosen]   # sequential: gentle on limits
 
     print(f"Checking {len(chosen)} provider(s): up to 2 small requests each.")
     pkg_logger = logging.getLogger("mie")

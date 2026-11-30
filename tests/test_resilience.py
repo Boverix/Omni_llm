@@ -370,6 +370,41 @@ class SmokeTests(unittest.IsolatedAsyncioTestCase):
         r = await smoke.check_provider(One("g", self.up.url, "k", "wanted"))
         self.assertTrue(any("single model usually ignores the name" in x for x in r["warnings"]))
 
+    def test_list_models_option(self):
+        self.up.json(200, {"data": [{"id": "vendor/model-a:free"}, {"id": "vendor/model-b"}, {"id": "Other/Free-Thing"}]})
+        env = {"MIE_ENV_FILE": "/nonexistent", "OPENROUTER_API_KEY": "k", "OPENROUTER_MODEL": "m", "OPENROUTER_BASE_URL": self.up.url}
+        with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(smoke.main(["--list", "openrouter"]), 0)
+        self.assertEqual(out.getvalue().split(), ["Other/Free-Thing", "vendor/model-a:free", "vendor/model-b"])
+        self.assertIn("3 of 3 models", err.getvalue())
+        with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()):
+            smoke.main(["--list", "openrouter", "--filter", "FREE"])
+        self.assertEqual(out.getvalue().split(), ["Other/Free-Thing", "vendor/model-a:free"])
+        with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(smoke.main(["--list", "nope"]), 2)
+        self.up.json(401, {"error": {"message": "bad"}})
+        with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(smoke.main(["--list", "openrouter"]), 1)
+        self.assertIn("auth", err.getvalue())
+
+    async def test_forced_timeout_beats_the_providers_own_and_is_restored(self):
+        p = FakeProvider("slowbox")
+        p.timeout = 180
+        await smoke.check_provider(p, timeout=7, check_models=False, force_timeout=True)
+        self.assertEqual(p.last_timeout, 7)
+        self.assertEqual(p.timeout, 180)                        # restored afterwards
+        await smoke.check_provider(p, timeout=7, check_models=False)
+        self.assertEqual(p.last_timeout, 180)                   # without the flag the provider's own value still wins
+
+    async def test_billing_and_timeout_hints_point_to_a_way_out(self):
+        self.up.json(402, {"error": {"message": "Insufficient credits"}})
+        r = await smoke.check_provider(OpenAICompatProvider("openrouter", self.up.url, "k", "openai/gpt-4o"), check_models=False)
+        self.assertEqual(r["error_kind"], "billing")
+        self.assertIn("--list openrouter --filter free", r["hint"].replace("<name>", "openrouter"))
+        self.assertIn("own model server", smoke.HINTS["timeout"])
+
     async def test_html_page_gets_a_specific_hint(self):
         self.up.response = (404, {}, b"<!doctype html><html><head><title>HTTP Status 404 - Not Found</title></head></html>")
         r = await smoke.check_provider(self.provider(), check_models=False)
