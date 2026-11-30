@@ -14,6 +14,7 @@ import os
 import sys
 import time
 
+from mie import __version__
 from mie.calls import _call
 from mie.config import load_env_file
 from mie.providers.base import Provider
@@ -194,7 +195,7 @@ def main(argv: list[str] | None = None) -> int:
         return [await check_provider(p, a.timeout or 30.0, not a.no_models, force_timeout=a.timeout is not None)
                 for p in chosen]   # sequential: gentle on limits
 
-    print(f"Checking {len(chosen)} provider(s): up to 2 small requests each.")
+    print(f"MIE {__version__}: checking {len(chosen)} provider(s), up to 2 small requests each.")
     pkg_logger = logging.getLogger("mie")
     old_level = pkg_logger.level
     pkg_logger.setLevel(logging.ERROR)   # the table below already reports every failure; skip the duplicate log lines

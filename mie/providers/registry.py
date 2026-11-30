@@ -32,6 +32,7 @@ PRESETS: dict[str, Preset] = {p.name: p for p in [
     Preset("openrouter", "https://openrouter.ai/api/v1"),
     Preset("sambanova", "https://api.sambanova.ai/v1"),
     Preset("cerebras", "https://api.cerebras.ai/v1"),
+    Preset("nvidia", "https://integrate.api.nvidia.com/v1"),   # NVIDIA NIM hosted API (build.nvidia.com); ids look like vendor/model
     # Local servers (OpenAI-compatible endpoints on your own machine): no key, no quota, prompts never leave the
     # machine, so they qualify for privacy=no-training requests. Default ports are the servers' own defaults.
     Preset("ollama", "http://localhost:11434/v1", "no-training", needs_key=False, tags=("local",), timeout=180),

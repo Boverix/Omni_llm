@@ -465,6 +465,8 @@ class SmokeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(smoke.main(["--no-models"]), 0)
         self.assertIn("groq", out.getvalue())
         self.assertIn("OK", out.getvalue())
+        from mie import __version__
+        self.assertIn(f"MIE {__version__}", out.getvalue())
         self.up.json(401, {"error": {"message": "bad key"}})
         with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(smoke.main(["--no-models"]), 1)

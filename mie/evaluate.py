@@ -17,6 +17,7 @@ import sys
 import time
 from pathlib import Path
 
+from mie import __version__
 from mie.config import load_env_file
 from mie.orchestrator import run_chat
 from mie.providers.base import Provider
@@ -140,6 +141,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-tokens", type=int, default=512, help="reply budget; reasoning models may need 1024 or more")
     a = ap.parse_args(argv)
 
+    print(f"MIE {__version__} evaluation")
     load_env_file(os.environ.get("MIE_ENV_FILE", ".env"))
     providers = build_providers()
     if not providers:

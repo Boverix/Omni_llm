@@ -12,6 +12,14 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(build_providers({"GROQ_MODEL": "m"}), {})
         self.assertEqual(set(build_providers({"GROQ_API_KEY": "k", "GROQ_MODEL": "m"})), {"groq"})
 
+    def test_nvidia_preset(self):
+        self.assertEqual(build_providers({"NVIDIA_API_KEY": "k"}), {})
+        self.assertEqual(build_providers({"NVIDIA_MODEL": "meta/llama-x"}), {})
+        p = build_providers({"NVIDIA_API_KEY": "k", "NVIDIA_MODEL": "meta/llama-x"})["nvidia"]
+        self.assertEqual((p.base_url, p.model, p.privacy), ("https://integrate.api.nvidia.com/v1", "meta/llama-x", "unknown"))
+        self.assertEqual(build_providers({"NVIDIA_API_KEY": "k", "NVIDIA_MODEL": "m", "NVIDIA_RPD": "100",
+                                          "NVIDIA_PRIVACY": "no-training"})["nvidia"].privacy, "no-training")
+
     def test_cloudflare_needs_account(self):
         env = {"CLOUDFLARE_API_KEY": "k", "CLOUDFLARE_MODEL": "m"}
         self.assertEqual(build_providers(env), {})

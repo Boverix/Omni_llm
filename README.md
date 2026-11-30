@@ -18,7 +18,7 @@ Find valid model ids for your key: `GET /api/providers/<name>/models`. A provide
 `<NAME>_API_KEY` and `<NAME>_MODEL` are set.
 
 ## What works now
-- OpenAI-compatible adapter with presets for Gemini, Groq, OpenRouter, Cloudflare Workers AI, SambaNova, Cerebras
+- OpenAI-compatible adapter with presets for Gemini, Groq, OpenRouter, Cloudflare Workers AI, SambaNova, Cerebras, NVIDIA NIM
   (add more in `mie/providers/registry.py`, or override any endpoint with `<NAME>_BASE_URL`).
 - **Modes** (`mode` in the request):
   - `single` - one provider, automatic failover down the ranking.
