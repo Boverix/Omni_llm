@@ -152,10 +152,18 @@ class OpenAICompatProvider(Provider):
         try:
             data = json.loads(body)
             choice = data["choices"][0]
-            text = choice["message"].get("content") or ""
+            message = choice["message"]
+            text = message.get("content") or ""
+            reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
         except (ValueError, KeyError, IndexError, TypeError, AttributeError) as e:
             raise ProviderError("server", "malformed response body") from e
         if not text.strip():
+            finish = choice.get("finish_reason")
+            if finish == "length" or (isinstance(reasoning, str) and reasoning.strip()):
+                # Reasoning ("thinking") models spend tokens on hidden reasoning first; with a small max_tokens nothing
+                # is left for the answer. That is a request-sizing problem, not a broken provider.
+                raise ProviderError("truncated", "no answer text: the model used its whole max_tokens budget before "
+                                                 "answering (reasoning models think first); raise max_tokens or turn thinking off")
             raise ProviderError("server", "empty completion")
         u = data.get("usage") or {}
         return ProviderResult(

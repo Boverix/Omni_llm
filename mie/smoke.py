@@ -12,6 +12,7 @@ import asyncio
 import logging
 import os
 import sys
+import time
 
 from mie.calls import _call
 from mie.config import load_env_file
@@ -32,13 +33,19 @@ HINTS = {
     "overloaded": "provider is overloaded: retry later",
     "too_large": "request rejected as too large",
     "context_exceeded": "prompt exceeded the model's context window",
+    "truncated": "the reply was cut off before any text (reasoning models think first): raise max_tokens or disable thinking",
 }
 PROMPT = "Reply with the single word: OK"
 
 
+SLOW_MS = 20_000
+
+
 def _listed(name: str, model: str) -> bool:
-    tail = lambda x: x.rsplit("/", 1)[-1]          # Gemini lists 'models/<id>'; OpenRouter 'vendor/<id>'
-    return name == model or tail(name) == tail(model)
+    def norm(x: str) -> str:   # Gemini lists 'models/<id>'; llama.cpp a path or '<file>.gguf'; compare the bare id
+        x = x.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].strip().lower()
+        return x[:-5] if x.endswith(".gguf") else x
+    return norm(name) == norm(model)
 
 
 async def check_provider(p: Provider, timeout: float = 30.0, check_models: bool = True) -> dict:
@@ -56,19 +63,34 @@ async def check_provider(p: Provider, timeout: float = 30.0, check_models: bool 
             names = await p.list_models(timeout)
             out["models_listed"] = any(_listed(n, p.model) for n in names)
             if not out["models_listed"]:
-                out["warnings"].append("configured model is not in the provider's model list")
+                shown = ", ".join(names[:5]) + (f" (+{len(names) - 5} more)" if len(names) > 5 else "")
+                out["warnings"].append(f"configured model is not in the provider's model list; it offers: {shown or 'nothing'}"
+                                       + ("  (a local server with a single model usually ignores the name)" if len(names) == 1 else ""))
         except Exception as e:                      # a missing /models endpoint is common and not fatal
             out["warnings"].append(f"model list unavailable ({getattr(e, 'kind', type(e).__name__)})")
     req = ChatRequest(prompt=PROMPT, temperature=0.0, max_tokens=64)   # room for models that think first
+    started = time.monotonic()
     res = await _call(p, req, timeout, retries=0)
-    if res.ok:
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    if res.error_kind == "truncated":
+        # Reachable, authenticated and answering - it just spent the tiny test budget thinking. That is a property of
+        # the model, so report it as working with a warning, not as a failure.
+        out.update(chat_ok=True, latency_ms=elapsed_ms, finish_reason="length")
+        out["warnings"].append("reasoning model: it used all 64 test tokens thinking and returned no text. It works, but "
+                               "give it a generous max_tokens (several hundred or more) or turn thinking off "
+                               "(Qwen3 documents a /no_think switch; check your server's help for a reasoning option)")
+    elif res.ok:
         out.update(chat_ok=True, latency_ms=res.latency_ms, finish_reason=res.finish_reason,
                    usage_reported=isinstance(res.usage.get("total_tokens"), int))
         if "ok" not in res.text.lower():
             out["warnings"].append("reply did not contain 'OK' (model may ignore instructions)")
         if not out["usage_reported"]:
             out["warnings"].append("no token usage reported: token quotas will not be tracked for this provider")
-    else:
+    if out["chat_ok"] and (out["latency_ms"] or 0) > SLOW_MS:
+        out["warnings"].append(f"slow: {out['latency_ms'] / 1000:.0f} s for a one-word reply. Multi-step modes (consensus, "
+                               "verify, debate) will take minutes with this provider; prefer it for single/multi, keep "
+                               f"it out of the judge role (JUDGE_PROVIDER=...) and raise {p.name.upper()}_TIMEOUT if needed")
+    if not out["chat_ok"]:
         hint = HINTS.get(res.error_kind, "unexpected failure")
         if HTML_MARK in (res.error or ""):
             hint = ("this URL answers with a web page, not an API: another server (a web server, a proxy, a router page) "

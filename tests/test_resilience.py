@@ -99,6 +99,43 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(_error_from_response(400, {}, b"\xff\xfe").kind, "bad_request")
 
 
+class TruncatedReplyTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.up = FakeUpstream()
+        self.addCleanup(self.up.close)
+        self.p = OpenAICompatProvider("llamacpp", self.up.url, "", "m")
+
+    async def call(self):
+        return await self.p.complete([Message("user", "hi")], temperature=0, max_tokens=64, timeout=5)
+
+    def reply(self, content, finish, **extra):
+        self.up.json(200, {"choices": [{"message": {"content": content, **extra}, "finish_reason": finish}]})
+
+    async def test_out_of_tokens_before_answering_is_truncated_not_server_error(self):
+        for content, finish, extra in [("", "length", {}), (None, "length", {}), ("", "stop", {"reasoning_content": "Let me think..."}),
+                                       ("  ", "length", {"reasoning": "hmm"})]:
+            self.reply(content, finish, **extra)
+            with self.assertRaises(ProviderError) as cm:
+                await self.call()
+            self.assertEqual(cm.exception.kind, "truncated", (content, finish, extra))
+            self.assertIn("max_tokens", str(cm.exception))
+
+    async def test_plain_empty_reply_is_still_a_server_error_and_real_text_still_works(self):
+        self.reply("", "stop")
+        with self.assertRaises(ProviderError) as cm:
+            await self.call()
+        self.assertEqual(cm.exception.kind, "server")
+        self.reply("answer", "stop", reasoning_content="thoughts")
+        self.assertEqual((await self.call()).text, "answer")
+
+    async def test_truncated_has_no_health_penalty_and_is_not_retried(self):
+        a = FakeProvider("a", error=ProviderError("truncated", "x"))
+        a.health.failure_threshold = 1
+        await run_chat(ChatRequest(prompt="x"), {"a": a})
+        self.assertEqual(a.calls, 1)
+        self.assertIsNone(a.health.unavailable_reason())
+
+
 class HealthKindsTests(unittest.TestCase):
     def test_request_problems_never_penalize_the_provider(self):
         h = ProviderHealth(failure_threshold=1)
@@ -264,6 +301,49 @@ class SmokeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(r["chat_ok"])
             self.assertIn(word, r["hint"], status)
         self.assertNotIn("k", r["error"].replace("provider-side", "").replace("nope", "")[:0])   # no key in output
+
+    async def test_reasoning_model_that_runs_out_of_tokens_counts_as_working_with_a_warning(self):
+        self.up.json(200, {"choices": [{"message": {"content": "", "reasoning_content": "thinking..."}, "finish_reason": "length"}]})
+        r = await smoke.check_provider(self.provider(), check_models=False)
+        self.assertTrue(r["chat_ok"])
+        self.assertTrue(any("reasoning model" in w and "/no_think" in w for w in r["warnings"]))
+        self.assertIsNotNone(r["latency_ms"])
+
+    async def test_slow_provider_is_warned_about(self):
+        class Slow(FakeProvider):
+            async def complete(self, messages, *, temperature, max_tokens, timeout):
+                res = await super().complete(messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout)
+                res.latency_ms = 53_000
+                res.usage = {"total_tokens": 5}
+                return res
+        r = await smoke.check_provider(Slow("llamacpp", text="OK"), check_models=False)
+        self.assertTrue(r["chat_ok"])
+        self.assertTrue(any("slow: 53 s" in w and "JUDGE_PROVIDER" in w and "LLAMACPP_TIMEOUT" in w for w in r["warnings"]))
+
+    def test_model_matching_is_tolerant_of_paths_extensions_and_case(self):
+        for listed, configured in [("qwen3-4b-abliterated-q4_k_m.gguf", "qwen3-4b-abliterated-q4_k_m"),
+                                   ("/Volumes/Samsung T5/LocalAI/models/q/qwen3-4b-abliterated-q4_k_m.gguf", "qwen3-4b-abliterated-q4_k_m"),
+                                   ("models/gemini-3.5-flash-lite", "gemini-3.5-flash-lite"),
+                                   ("QWEN3-4B", "qwen3-4b"), ("C:\\models\\q.gguf", "q"),
+                                   ("vendor/model:free", "other/model:free")]:
+            self.assertTrue(smoke._listed(listed, configured), (listed, configured))
+        for listed, configured in [("qwen3-4b", "qwen3-8b"), ("model-a", "model-a-instruct"), ("", "x")]:
+            self.assertFalse(smoke._listed(listed, configured), (listed, configured))
+
+    async def test_unlisted_model_warning_shows_what_is_available(self):
+        class Models(OpenAICompatProvider):
+            async def list_models(s, timeout=15.0):
+                return [f"model-{i}" for i in range(8)]
+        self.ok_reply()
+        r = await smoke.check_provider(Models("g", self.up.url, "k", "wanted"))
+        w = next(x for x in r["warnings"] if "not in the provider's model list" in x)
+        self.assertIn("model-0", w)
+        self.assertIn("+3 more", w)
+        class One(OpenAICompatProvider):
+            async def list_models(s, timeout=15.0):
+                return ["/path/only-model.gguf"]
+        r = await smoke.check_provider(One("g", self.up.url, "k", "wanted"))
+        self.assertTrue(any("single model usually ignores the name" in x for x in r["warnings"]))
 
     async def test_html_page_gets_a_specific_hint(self):
         self.up.response = (404, {}, b"<!doctype html><html><head><title>HTTP Status 404 - Not Found</title></head></html>")

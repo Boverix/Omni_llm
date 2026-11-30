@@ -83,10 +83,21 @@ with a concrete fix (wrong key, wrong base URL or model id, rate limit, unreacha
 provider answered. `MIE_LIVE_SMOKE=1 python -m unittest tests.test_resilience.LiveSmokeTests` runs the same check as
 an opt-in test; the normal suite never touches the network.
 
+### Slow or reasoning local models
+A small model on a CPU can be very slow (a few tokens per second), and models that "think" first (Qwen3 and similar) can
+spend a whole token budget on hidden reasoning and return no text. MIE reports that as `truncated` (a request-sizing
+problem, no penalty for the provider) and `python -m mie.smoke` shows it as working with a warning. Practical rules:
+- use such a provider for `single`/`multi`, not as the **judge** in `consensus`/`debate` (the judge prompt contains every
+  answer and can be thousands of tokens): set `JUDGE_PROVIDER=gemini` (or another fast provider);
+- give it room: it needs a generous `max_tokens`, or turn its thinking off (Qwen3 documents a `/no_think` switch; your server
+  may also have a reasoning option - check its `--help`);
+- raise `<NAME>_TIMEOUT`, and check `python -m mie.smoke` for the measured latency before trusting multi-step modes;
+- `python -m mie.evaluate` sends `max_tokens=512`, which a thinking model can exhaust: expect unanswered questions for it.
+
 ## Failure handling
 Errors are classified so each gets the right response: `auth` (401), `permission` (403), `billing` (402) and `rate_limit`
 (429) put the provider on cooldown (1 h, 30 min, 6 h, and the `Retry-After` value respectively); `bad_request`,
-`too_large` and `context_exceeded` are blamed on the request, not the provider, so the provider stays available and
+`too_large`, `context_exceeded` and `truncated` (no answer text before `max_tokens` ran out) are blamed on the request, not the provider, so the provider stays available and
 the request fails over to the next one; `timeout`, `network`, `server` and `overloaded` count towards the circuit
 breaker and are retried once with exponential backoff plus jitter. `Retry-After` is read as seconds or an HTTP date and
 can only lengthen a wait; if it asks for more than 10 s the request fails over instead of blocking.

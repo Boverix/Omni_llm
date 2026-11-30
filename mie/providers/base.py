@@ -19,7 +19,7 @@ class ProviderError(Exception):
         self.retry_after = retry_after
 
 
-NO_PENALTY = {"bad_request", "context_exceeded", "too_large"}
+NO_PENALTY = {"bad_request", "context_exceeded", "too_large", "truncated"}
 LONG_COOLDOWN = {"auth": 3600.0, "permission": 1800.0, "billing": 6 * 3600.0}
 
 
@@ -89,7 +89,7 @@ class ProviderHealth:
     def record_failure(self, err: ProviderError) -> None:
         """Update health for one failed attempt.
 
-        * bad_request, context_exceeded, too_large: the REQUEST was the problem, not the provider - no penalty.
+        * bad_request, context_exceeded, too_large, truncated: the REQUEST was the problem, not the provider - no penalty.
         * auth (bad key) and permission (no access to this model) and billing (out of credits): will not fix
           themselves quickly, so a long cooldown instead of hammering the provider.
         * rate_limit: cool down for Retry-After (or the default window).
