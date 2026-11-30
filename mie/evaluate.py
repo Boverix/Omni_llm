@@ -12,6 +12,7 @@ import argparse
 import asyncio
 import json
 import os
+import random
 import re
 import sys
 import time
@@ -19,6 +20,7 @@ from pathlib import Path
 
 from mie import __version__
 from mie.config import load_env_file
+from mie.evalgen import generate
 from mie.orchestrator import run_chat
 from mie.providers.base import Provider
 from mie.providers.registry import build_providers
@@ -113,24 +115,63 @@ async def preflight(providers: dict[str, Provider], timeout: float = 25.0) -> tu
     return usable, dropped
 
 
+def paired(report: dict, mode: str, baseline: str) -> dict:
+    """Question-by-question comparison of one config against a baseline: the number that matters at small sample sizes."""
+    base = {r["id"]: r["correct"] for r in report[baseline]["rows"]}
+    fixed = broke = same_right = same_wrong = 0
+    for r in report[mode]["rows"]:
+        if r["id"] not in base:
+            continue
+        b, m = base[r["id"]], r["correct"]
+        fixed += m and not b
+        broke += b and not m
+        same_right += m and b
+        same_wrong += (not m) and (not b)
+    return {"fixed": fixed, "broke": broke, "same_right": same_right, "same_wrong": same_wrong}
+
+
 def format_table(report: dict) -> str:
     lines = [f"{'config':<28}{'accuracy':>9}{'answered':>10}{'calls':>7}{'avg s':>7}"]
     for name, r in sorted(report.items(), key=lambda kv: -(kv[1]["accuracy"] or 0)):
         lines.append(f"{name:<28}{r['accuracy']:>9.1%}{r['answered']:>7}/{r['questions']:<3}{r['calls']:>7}{r['avg_latency_s']:>7}")
-    singles = [r["accuracy"] for k, r in report.items() if k.startswith("single:") and r["accuracy"] is not None]
+    singles = {k: r for k, r in report.items() if k.startswith("single:") and r["accuracy"] is not None}
+    cats = sorted({c for r in report.values() for c in r["by_category"]})
+    if len(cats) > 1:
+        lines.append("")
+        lines.append("accuracy by category:")
+        lines.append(f"{'config':<28}" + "".join(f"{c[:11]:>12}" for c in cats))
+        for name, r in report.items():
+            lines.append(f"{name:<28}" + "".join(f"{r['by_category'].get(c, float('nan')):>12.0%}" for c in cats))
     if singles:
-        best = max(singles)
+        best = max(singles, key=lambda k: (singles[k]["accuracy"], -singles[k]["calls"]))
+        n = singles[best]["questions"]
+        lines.append("")
+        lines.append(f"vs the best single provider ({best}, {singles[best]['accuracy']:.0%}), question by question:")
         for k, r in report.items():
-            if not k.startswith("single:") and r["accuracy"] is not None:
-                lines.append(f"{k} vs best single provider: {r['accuracy'] - best:+.1%} accuracy, "
-                             f"{r['calls']} calls vs {report[next(s for s in report if s.startswith('single:'))]['questions']} per provider")
+            if k.startswith("single:") or r["accuracy"] is None:
+                continue
+            c = paired(report, k, best)
+            per_q = r["calls"] / max(1, r["questions"])
+            lines.append(f"  {k}: fixed {c['fixed']}, broke {c['broke']} (net {c['fixed'] - c['broke']:+d} of {n}); "
+                         f"{per_q:.1f} calls/question vs {singles[best]['calls'] / max(1, n):.1f}")
+        lines.append(f"  With {n} questions one question is {100 / max(1, n):.1f} points. A mode only earns its extra calls if it "
+                     "fixes clearly more than it breaks; gaps of 1-2 questions are noise.")
+        if all(r["accuracy"] >= 0.98 for r in singles.values()):
+            lines.append("  Every single provider is near 100%: this question set is too easy to compare anything. "
+                         "Add --hard 30 for questions single models actually get wrong.")
     return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--questions", type=Path, default=DEFAULT_QUESTIONS)
-    ap.add_argument("--limit", type=int, default=None, help="use only the first N questions")
+    ap.add_argument("--limit", type=int, default=None, help="use only the first N questions of the file set")
+    ap.add_argument("--sample", type=int, default=None, help="use N random questions from the file set (see --seed)")
+    ap.add_argument("--categories", default="", help="file set only: comma list, e.g. logic,code,trap")
+    ap.add_argument("--hard", type=int, default=0, help="add N generated hard questions (long arithmetic, calendar, letter "
+                    "counting ...) with machine-computed answers")
+    ap.add_argument("--hard-only", action="store_true", help="skip the file set; use only --hard questions")
+    ap.add_argument("--seed", type=int, default=1, help="seed for --sample and --hard (same seed, same questions)")
     ap.add_argument("--modes", default="consensus,auto", help="comma list of modes to compare besides each provider alone, e.g. consensus,verify,debate,agents")
     ap.add_argument("--delay", type=float, default=0.0, help="seconds to wait between questions (rate limits)")
     ap.add_argument("--out", type=Path, default=Path("eval-report.json"))
@@ -162,7 +203,19 @@ def main(argv: list[str] | None = None) -> int:
         if not providers:
             print("No provider passed the pre-check; fix them with python -m mie.smoke.", file=sys.stderr)
             return 2
-    questions = load_questions(a.questions, a.limit)
+    questions = [] if a.hard_only else load_questions(a.questions)
+    if a.categories:
+        keep = {c for c in a.categories.split(",") if c}
+        questions = [q for q in questions if q["category"] in keep]
+    if a.sample:
+        questions = random.Random(a.seed).sample(questions, min(a.sample, len(questions)))
+    elif a.limit:
+        questions = questions[:a.limit]
+    if a.hard:
+        questions += generate(a.hard, a.seed)
+    if not questions:
+        print("No questions selected.", file=sys.stderr)
+        return 2
     modes = [m for m in a.modes.split(",") if m]
     if len(providers) < 2 and any(m in ("consensus", "debate", "verify", "agents", "auto") for m in modes):
         print(f"Note: only {len(providers)} provider(s) usable, so multi-provider modes cannot show a real comparison.")

@@ -121,9 +121,17 @@ Everything uses `sqlite3` from the standard library (`MIE_DB`, default `mie.db`,
 - Not done: learning limits from `x-ratelimit-*` headers (provider formats are unverified), conversation threading.
 
 ## Evaluate before trusting it
-`python -m mie.evaluate --providers gemini,groq --limit 15 --modes consensus,verify --max-tokens 1024 --delay 3` runs 52 objectively checkable questions
+`python -m mie.evaluate --providers gemini,groq,nvidia --hard-only --hard 13 --modes consensus,verify --max-tokens 2048 --delay 3` runs 52 objectively checkable questions
 (`eval/questions.jsonl`) through every configured provider alone and through each mode, then prints accuracy,
 latency and provider calls, so you can see whether consensus actually beats your best single provider.
+**Pick questions that can discriminate.** The 52 hand-written questions are easy: three strong models all score 100%, so
+nothing can be compared (a real run did exactly that). `--hard N` adds generated questions with machine-computed answers
+that single models do get wrong (5-digit multiplication, modular arithmetic, weekdays, day counts, letter counting, string
+reversal, gcd, prime factors, base conversion ...); `--hard-only` skips the easy set; `--seed` makes a run reproducible;
+`--sample N` and `--categories` pick from the file set. The report counts, question by question, how many a mode **fixed**
+and **broke** compared with the best single provider, which is the number to trust at small sample sizes. Use at least
+about 30 questions before believing a difference.
+
 It uses real quota (it prints an estimate and asks first). Before the run it sends one tiny request to each provider and
 skips the ones that would waste it (bad key, no credits, wrong model id, or slower than 25 s); `--providers` picks a subset,
 `--no-preflight` skips the check, and `--max-tokens` raises the reply budget for reasoning models. Small models and a small question set give noisy
