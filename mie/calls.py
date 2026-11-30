@@ -11,10 +11,13 @@ from typing import Callable
 
 from mie import consensus as cons
 from mie.providers.base import Provider, ProviderError
+from mie.retry import backoff_delay
 from mie.schemas import ChatRequest, ProviderResult
 
 log = logging.getLogger("mie.calls")
-RETRYABLE = {"timeout", "network", "server"}
+RETRYABLE = {"timeout", "network", "server", "overloaded"}
+MAX_RETRY_WAIT = 10.0  # if the provider asks for longer, fail over instead of blocking the request
+_sleep = asyncio.sleep  # module-level so tests can replace it
 
 
 REQUEST_ID: contextvars.ContextVar[str] = contextvars.ContextVar("mie_request_id", default="")
@@ -85,7 +88,8 @@ async def _call(
         p.health.record_attempt()
         start = time.monotonic()
         try:
-            res = await p.complete(messages, temperature=req.temperature, max_tokens=req.max_tokens, timeout=timeout)
+            res = await p.complete(messages, temperature=req.temperature, max_tokens=req.max_tokens,
+                                   timeout=p.timeout or timeout)
             p.health.record_success(res.latency_ms)
             _emit(CallEvent(p.name, p.model, True, res.latency_ms, usage=dict(res.usage or {})))
             return res
@@ -94,9 +98,12 @@ async def _call(
             p.health.record_failure(e)
             _emit(CallEvent(p.name, p.model, False, int((time.monotonic() - start) * 1000), error_kind=e.kind))
             log.warning("provider=%s attempt=%d kind=%s", p.name, attempt + 1, e.kind)
-            if e.kind not in RETRYABLE or p.health.unavailable_reason():
+            if attempt == retries or e.kind not in RETRYABLE or p.health.unavailable_reason():
+                break  # out of attempts, not worth retrying, or the provider asked us to stay away
+            delay = backoff_delay(attempt + 1, e.retry_after)
+            if delay > MAX_RETRY_WAIT:
                 break
-            await asyncio.sleep(0.5 * (attempt + 1))
+            await _sleep(delay)
     assert last is not None
     return ProviderResult(p.name, p.model, False, error=str(last), error_kind=last.kind)
 
