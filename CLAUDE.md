@@ -20,4 +20,7 @@
   a fixed whitelist. The UI must stay free of inline scripts/styles (CSP) and escape every interpolated value with `esc()`.
 - Treat everything coming back from a provider (text, counters, finish reasons, errors) as hostile; validate types at the adapter.
 - Scan outgoing text with `Security.check_request` before any provider call; never put findings' values in logs or responses.
+- Failure kinds are defined in `openai_compat._error_from_response` and acted on in `ProviderHealth.record_failure`; a new kind
+  needs both, plus `calls.RETRYABLE` if retryable, plus a hint in `smoke.HINTS`.
+- Run `python -m mie.smoke` after changing any endpoint, model id or adapter behaviour (needs real keys; offline tests cannot prove it).
 - Roadmap: Phases 1-3 done; Phase 4: sqlite, quotas, metrics, security done; remaining: cache, streaming, deployment docs.

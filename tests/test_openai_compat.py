@@ -40,8 +40,9 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((r.usage["total_tokens"], r.finish_reason), (None, None))
 
     async def test_error_mapping(self):
-        for status, kind in [(401, "auth"), (403, "auth"), (429, "rate_limit"), (400, "bad_request"),
-                             (404, "bad_request"), (500, "server"), (503, "server")]:
+        for status, kind in [(401, "auth"), (403, "permission"), (402, "billing"), (429, "rate_limit"),
+                             (400, "bad_request"), (404, "bad_request"), (413, "too_large"), (500, "server"),
+                             (503, "server"), (529, "overloaded")]:
             with self.subTest(status=status):
                 self.up.json(status, {"error": {"message": "nope"}})
                 with self.assertRaises(ProviderError) as cm:

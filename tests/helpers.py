@@ -14,11 +14,13 @@ class FakeProvider(Provider):
         self.name, self.model, self.privacy = name, f"{name}-model", privacy
         self.tags, self.context_tokens, self.last_messages = frozenset(tags), context_tokens, None
         self.history = []
+        self.last_timeout = None
         self.health = ProviderHealth()
         self.text, self.error, self.delay, self.calls = text, error, delay, 0
 
     async def complete(self, messages, *, temperature, max_tokens, timeout):
         self.calls += 1
+        self.last_timeout = timeout
         self.last_messages = messages
         self.history.append(messages)
         if self.delay:

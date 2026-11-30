@@ -20,6 +20,9 @@ class Preset:
     name: str
     base_url: str
     privacy: str = "unknown"
+    needs_key: bool = True            # local servers run without one
+    tags: tuple = ()
+    timeout: float | None = None      # local models can be slow; remote ones use the request default
 
 
 PRESETS: dict[str, Preset] = {p.name: p for p in [
@@ -28,6 +31,11 @@ PRESETS: dict[str, Preset] = {p.name: p for p in [
     Preset("openrouter", "https://openrouter.ai/api/v1"),
     Preset("sambanova", "https://api.sambanova.ai/v1"),
     Preset("cerebras", "https://api.cerebras.ai/v1"),
+    # Local servers (OpenAI-compatible endpoints on your own machine): no key, no quota, prompts never leave the
+    # machine, so they qualify for privacy=no-training requests. Default ports are the servers' own defaults.
+    Preset("ollama", "http://localhost:11434/v1", "no-training", needs_key=False, tags=("local",), timeout=180),
+    Preset("lmstudio", "http://localhost:1234/v1", "no-training", needs_key=False, tags=("local",), timeout=180),
+    Preset("llamacpp", "http://localhost:8080/v1", "no-training", needs_key=False, tags=("local",), timeout=180),
     # Cloudflare needs the account id in the URL; handled below.
     Preset("cloudflare", "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1"),
 ]}
@@ -38,13 +46,21 @@ def _int(env, key: str) -> int | None:
     return int(v) if v.isdigit() and int(v) > 0 else None
 
 
+def _float(env, key: str) -> float | None:
+    try:
+        v = float(env.get(key, "").strip())
+    except ValueError:
+        return None
+    return v if 0 < v <= 3600 else None
+
+
 def build_providers(env: dict[str, str] | None = None) -> dict[str, Provider]:
     env = os.environ if env is None else env
     out: dict[str, Provider] = {}
     for name, preset in PRESETS.items():
         key = env.get(f"{name.upper()}_API_KEY", "").strip()
         model = env.get(f"{name.upper()}_MODEL", "").strip()
-        if not key or not model:
+        if not model or (preset.needs_key and not key):
             continue
         base = preset.base_url
         if "{CLOUDFLARE_ACCOUNT_ID}" in base:
@@ -59,7 +75,8 @@ def build_providers(env: dict[str, str] | None = None) -> dict[str, Provider]:
             privacy=env.get(f"{name.upper()}_PRIVACY", preset.privacy),
             rpm_limit=int(rpm) if rpm.isdigit() else None,
             rpd_limit=_int(env, f"{name.upper()}_RPD"), tpd_limit=_int(env, f"{name.upper()}_TPD"),
-            tags=frozenset(t.strip().lower() for t in env.get(f"{name.upper()}_TAGS", "").split(",") if t.strip()),
+            tags=frozenset(preset.tags) | frozenset(t.strip().lower() for t in env.get(f"{name.upper()}_TAGS", "").split(",") if t.strip()),
+            timeout=_float(env, f"{name.upper()}_TIMEOUT") or preset.timeout,
             context_tokens=int(ctx) if (ctx := env.get(f"{name.upper()}_CONTEXT", "").strip()).isdigit() else None,
         )
     return out

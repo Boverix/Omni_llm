@@ -13,6 +13,7 @@ import urllib.error
 import urllib.request
 
 from mie.providers.base import Provider, ProviderError, ProviderHealth
+from mie.retry import retry_after_seconds
 from mie.schemas import Message, ProviderResult
 
 
@@ -51,29 +52,43 @@ def _count(v) -> int | None:
     return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 10**12 else None
 
 
-def _retry_after(headers: dict) -> float | None:
-    try:
-        return min(max(float(headers["retry-after"]), 1.0), 3600.0)
-    except (KeyError, ValueError):
-        return None
+CONTEXT_HINTS = ("context length", "context_length", "context window", "maximum context", "prompt is too long",
+                 "input is too long", "reduce the length", "exceeds the context", "exceed the context",
+                 "too many tokens in", "maximum number of tokens allowed")
 
 
 def _error_from_response(status: int, headers: dict, body: bytes) -> ProviderError:
-    detail = ""
+    """Map an HTTP error to one canonical kind (see ProviderHealth.record_failure for what each kind does)."""
+    detail, code = "", ""
     try:
         data = json.loads(body)
         err = data.get("error", data) if isinstance(data, dict) else data
-        detail = err.get("message", "") if isinstance(err, dict) else str(err)
+        if isinstance(err, dict):
+            detail, code = str(err.get("message", "")), str(err.get("code", "") or err.get("type", ""))
+        else:
+            detail = str(err)
     except ValueError:
         detail = body[:200].decode("utf-8", "replace")
-    detail = (detail or "")[:200]
-    if status in (401, 403):
+    detail = detail[:200]
+    haystack = f"{detail} {code}".lower()
+    wait = retry_after_seconds(headers.get("retry-after"))
+    if status in (400, 413, 422) and any(h in haystack for h in CONTEXT_HINTS):
+        return ProviderError("context_exceeded", f"HTTP {status}: {detail}")   # try a bigger-context provider
+    if status == 401:
         return ProviderError("auth", f"HTTP {status}: {detail}")
+    if status == 402:
+        return ProviderError("billing", f"HTTP {status}: {detail}")
+    if status == 403:
+        return ProviderError("permission", f"HTTP {status}: {detail}")
     if status == 429:
-        return ProviderError("rate_limit", f"HTTP 429: {detail}", _retry_after(headers))
-    if status in (400, 404, 413, 422):
+        return ProviderError("rate_limit", f"HTTP 429: {detail}", wait)
+    if status == 413:
+        return ProviderError("too_large", f"HTTP {status}: {detail}")
+    if status in (400, 404, 422):
         return ProviderError("bad_request", f"HTTP {status}: {detail}")
-    return ProviderError("server", f"HTTP {status}: {detail}", _retry_after(headers))
+    if status == 529 or "overload" in haystack:
+        return ProviderError("overloaded", f"HTTP {status}: {detail}", wait)
+    return ProviderError("server", f"HTTP {status}: {detail}", wait)
 
 
 class OpenAICompatProvider(Provider):
@@ -81,7 +96,7 @@ class OpenAICompatProvider(Provider):
         self, name: str, base_url: str, api_key: str, model: str, *,
         privacy: str = "unknown", rpm_limit: int | None = None,
         rpd_limit: int | None = None, tpd_limit: int | None = None,
-        tags: frozenset = frozenset(), context_tokens: int | None = None,
+        tags: frozenset = frozenset(), context_tokens: int | None = None, timeout: float | None = None,
         health: ProviderHealth | None = None, transport=_urllib_transport,
     ):
         self.name = name
@@ -90,6 +105,7 @@ class OpenAICompatProvider(Provider):
         self.model = model
         self.privacy = privacy
         self.tags = frozenset(tags)
+        self.timeout = timeout
         self.context_tokens = context_tokens
         self.health = health or ProviderHealth(rpm_limit=rpm_limit, rpd_limit=rpd_limit, tpd_limit=tpd_limit)
         self._transport = transport
@@ -103,7 +119,7 @@ class OpenAICompatProvider(Provider):
             data=None if payload is None else json.dumps(payload).encode(),
             method="GET" if payload is None else "POST",
             headers={
-                "Authorization": f"Bearer {self._api_key}",
+                **({"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}),  # local servers need none
                 "Content-Type": "application/json",
                 "Accept": "application/json",
                 "User-Agent": "mie/0.1",  # some CDNs reject the default Python-urllib agent

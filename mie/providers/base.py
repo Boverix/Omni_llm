@@ -19,6 +19,10 @@ class ProviderError(Exception):
         self.retry_after = retry_after
 
 
+NO_PENALTY = {"bad_request", "context_exceeded", "too_large"}
+LONG_COOLDOWN = {"auth": 3600.0, "permission": 1800.0, "billing": 6 * 3600.0}
+
+
 def _locked(fn):
     @functools.wraps(fn)
     def wrapper(self, *a, **k):
@@ -83,15 +87,26 @@ class ProviderHealth:
 
     @_locked
     def record_failure(self, err: ProviderError) -> None:
+        """Update health for one failed attempt.
+
+        * bad_request, context_exceeded, too_large: the REQUEST was the problem, not the provider - no penalty.
+        * auth (bad key) and permission (no access to this model) and billing (out of credits): will not fix
+          themselves quickly, so a long cooldown instead of hammering the provider.
+        * rate_limit: cool down for Retry-After (or the default window).
+        * overloaded/server/timeout/network: count towards the circuit breaker; a Retry-After hint also cools down.
+        """
         self.total_errors += 1
         self.last_error = f"{err.kind}: {err}"[:200]
-        if err.kind == "bad_request":
-            return  # caller's fault, not the provider's health
+        if err.kind in NO_PENALTY:
+            return
         self.consecutive_failures += 1
-        if err.kind == "auth":
-            self.cooldown_until = self.clock() + 3600  # a bad key will not fix itself
+        long = LONG_COOLDOWN.get(err.kind)
+        if long:
+            self.cooldown_until = self.clock() + long
         elif err.kind == "rate_limit":
             self.cooldown_until = self.clock() + (err.retry_after or self.open_seconds)
+        elif err.retry_after and err.kind in ("overloaded", "server"):
+            self.cooldown_until = self.clock() + err.retry_after
         elif self.consecutive_failures >= self.failure_threshold:
             self.cooldown_until = self.clock() + self.open_seconds
 
@@ -120,6 +135,7 @@ class Provider(ABC):
     model: str
     privacy: str  # "no-training" | "may-train" | "unknown" - used by routing in Phase 2
     health: ProviderHealth
+    timeout: float | None = None   # per-provider call timeout override (slow local models)
     tags: frozenset = frozenset()  # e.g. code, reasoning, research, fast, strong, judge
     context_tokens: int | None = None
 

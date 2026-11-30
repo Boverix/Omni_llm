@@ -38,6 +38,8 @@ Find valid model ids for your key: `GET /api/providers/<name>/models`. A provide
   capability tags you set per provider (`<NAME>_TAGS`, `<NAME>_CONTEXT`). Every response includes the ranking and
   why providers were excluded.
 - Per-provider health: circuit breaker, `Retry-After` cooldowns, local RPM guard, one bounded retry.
+- **Local models** (Ollama, LM Studio, llama.cpp): set `<NAME>_MODEL`, no key needed. They count as `no-training`
+  providers, so `privacy: "no-training"` requests can use them; slower models get a 180 s default timeout.
 - Web UI at `/`: side-by-side responses, final answer, contradictions, uncertainties, routing details.
 - Persistence, daily quotas and a metrics dashboard (see below). Not implemented yet: caching, streaming.
 
@@ -65,6 +67,26 @@ count). No agent chooses what runs next, and nothing executes model-generated co
 - **Honest limits:** the research agent has no web access, so it recalls model knowledge and is told never to invent
   sources. Review is model-based apart from the arithmetic checks, so "no issues found" is not proof, and a debate
   between models with shared training data can reinforce a shared error. Both caveats are included in every response.
+
+## Checking that your providers really work
+Endpoints, model ids and response formats change, and none of them is verified by this project. After editing `.env`
+(and whenever something breaks) run:
+
+    python -m mie.smoke [--providers groq,gemini] [--no-models]
+
+It makes at most 2 small requests per provider (a model-list call and one tiny completion), confirms the configured
+model exists, checks that token usage is reported (quota tracking needs it) and, on failure, prints the error kind
+with a concrete fix (wrong key, wrong base URL or model id, rate limit, unreachable server ...). Exit code 0 means every
+provider answered. `MIE_LIVE_SMOKE=1 python -m unittest tests.test_resilience.LiveSmokeTests` runs the same check as
+an opt-in test; the normal suite never touches the network.
+
+## Failure handling
+Errors are classified so each gets the right response: `auth` (401), `permission` (403), `billing` (402) and `rate_limit`
+(429) put the provider on cooldown (1 h, 30 min, 6 h, and the `Retry-After` value respectively); `bad_request`,
+`too_large` and `context_exceeded` are blamed on the request, not the provider, so the provider stays available and
+the request fails over to the next one; `timeout`, `network`, `server` and `overloaded` count towards the circuit
+breaker and are retried once with exponential backoff plus jitter. `Retry-After` is read as seconds or an HTTP date and
+can only lengthen a wait; if it asks for more than 10 s the request fails over instead of blocking.
 
 ## Persistence, quotas and metrics (Phase 4)
 Everything uses `sqlite3` from the standard library (`MIE_DB`, default `mie.db`, created with mode `0600`).
