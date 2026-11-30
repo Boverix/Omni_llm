@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from mie.providers.base import Provider
 from mie.schemas import ChatRequest
 
+PREFER_BONUS = 100.0   # MIE_PREFER outranks every other score component (tags, latency, headroom top out near +3)
+
 KINDS = {
     "code": ("```", "python", "javascript", "typescript", "function", "bug", "traceback", "stack trace",
              "regex", "sql", "refactor", "unit test", "compile", "def ", "class ", "algorithm", "code"),
@@ -109,6 +111,10 @@ def rank(profile: Profile, providers: dict[str, Provider], req: ChatRequest) -> 
             if frac >= 0.9:
                 score -= 1.0
                 why_list.append("-1 near daily cap")
+        near_cap = bool(u and p.health.rpd_limit and u["calls_today"] / p.health.rpd_limit >= 0.9)
+        if p.priority is not None and not near_cap:   # a preferred provider close to its daily cap yields to the others
+            score += PREFER_BONUS - 10.0 * p.priority
+            why_list.append(f"+{PREFER_BONUS - 10.0 * p.priority:.0f} preferred (MIE_PREFER #{p.priority + 1})")
         routing.scores[p.name] = score
         routing.reasons[p.name] = why_list
         routing.ranked.append(p)

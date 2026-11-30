@@ -1,7 +1,7 @@
 # Multi-LLM Intelligence Engine (MIE)
 
 Personal, self-hosted tool that sends prompts to several free-tier LLM providers and compares their answers.
-**Status: Phase 4 in progress (persistence, quotas, metrics, security hardening done; caching, streaming, deployment docs pending).** Single-user. **Python standard library only: no pip install, no Docker, no Node.js.**
+**Status: Phases 1-4 complete.** Whether the multi-model modes beat a single provider is measured, not assumed: see "Evaluate before trusting it". Single-user. **Python standard library only: no pip install, no Docker, no Node.js.**
 
 > **Disclaimer:** Public code, provided as-is. If you run it, you alone are responsible for your API keys,
 > each provider's terms of service and quotas, and any data you send. Many free tiers may use prompts for
@@ -33,7 +33,7 @@ Find valid model ids for your key: `GET /api/providers/<name>/models`. A provide
     research tasks use the data-analysis and research agents (about 4-6 calls).
   - `debate` - 2-4 providers answer, critique each other for up to `rounds` rounds (stops early when nobody changes
     position), then the judge consolidates.
-- **Routing** (`mie/routing.py`, no extra model calls): task kind/complexity, estimated context size, privacy
+- **Routing** (`mie/routing.py`, no extra model calls; `MIE_PREFER=groq,nvidia,gemini` puts providers you trust first, otherwise ties go alphabetical): task kind/complexity, estimated context size, privacy
   requirement (`privacy: "no-training"`), provider health and cooldowns, local RPM headroom, observed latency, and
   capability tags you set per provider (`<NAME>_TAGS`, `<NAME>_CONTEXT`). Every response includes the ranking and
   why providers were excluded.
@@ -103,6 +103,19 @@ the request fails over to the next one; `timeout`, `network`, `server` and `over
 breaker and are retried once with exponential backoff plus jitter. `Retry-After` is read as seconds or an HTTP date and
 can only lengthen a wait; if it asks for more than 10 s the request fails over instead of blocking.
 
+## Documentation
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): install, systemd, TLS reverse proxy (nginx/Caddy examples in `deploy/`), backups, upgrades, troubleshooting, checklist.
+- [docs/CONFIGURATION.md](docs/CONFIGURATION.md): every setting. A test fails if the code reads a setting that is not documented there.
+
+## Answer cache and live progress
+- **Cache** (`MIE_CACHE_TTL=300` turns it on): an identical request with `temperature: 0` is answered from memory at no quota
+  cost, and identical requests arriving together share one run. Failures are never cached, the cache lives in memory only and
+  "delete everything" clears it. Responses carry `"cache": "hit" | "dedup" | "miss"`. In the web page tick *reproducible* to send
+  temperature 0.
+- **Live progress** (`POST /api/chat/stream`, the *live progress* tick in the page): server-sent events `start`, one `call` per
+  provider attempt (provider, outcome, milliseconds, never answer text), then `done` with the same body as `/api/chat`. This is
+  progress, not token-by-token streaming: providers are still called without streaming.
+
 ## Persistence, quotas and metrics (Phase 4)
 Everything uses `sqlite3` from the standard library (`MIE_DB`, default `mie.db`, created with mode `0600`).
 - **Privacy by default:** only metadata is stored (timings, provider names, error kinds, token counts, workflow
@@ -121,19 +134,63 @@ Everything uses `sqlite3` from the standard library (`MIE_DB`, default `mie.db`,
 - Not done: learning limits from `x-ratelimit-*` headers (provider formats are unverified), conversation threading.
 
 ## Evaluate before trusting it
-`python -m mie.evaluate --providers gemini,groq --limit 15 --modes consensus,verify --max-tokens 1024 --delay 3` runs 52 objectively checkable questions
+`python -m mie.evaluate --providers gemini,groq,nvidia --hard-only --hard 32 --hard-level 2 --modes consensus,verify --max-tokens 4096 --delay 3` runs 52 objectively checkable questions
 (`eval/questions.jsonl`) through every configured provider alone and through each mode, then prints accuracy,
 latency and provider calls, so you can see whether consensus actually beats your best single provider.
+**Pick questions that can discriminate.** The 52 hand-written questions are easy: three strong models all score 100%, so
+nothing can be compared (a real run did exactly that). `--hard N` adds generated questions with machine-computed answers
+that single models do get wrong (5-digit multiplication, modular arithmetic, weekdays, day counts, letter counting, string
+reversal, gcd, prime factors, base conversion ...); `--hard-only` skips the easy set; `--seed` makes a run reproducible;
+`--sample N` and `--categories` pick from the file set; `--repeat N` runs everything N times. The generated set has 16 task types, three of
+them not arithmetic (code tracing, constraint puzzles, word tasks), so `verify`'s calculator gives it no advantage there. The report counts, question by question, how many a mode **fixed**
+and **broke** compared with the best single provider, which is the number to trust at small sample sizes. Use at least
+about 30 questions before believing a difference.
+
+**Run out of tokens is not the same as wrong.** Reasoning models spend their reply budget thinking; if it runs out they return
+nothing, which would be scored as a wrong answer and make the table measure thinking room instead of accuracy (a real run lost
+about 48 answers this way at 2048 tokens). The evaluator therefore retries such a call once with double the tokens (`--no-grow`
+turns that off), counts the retry in calls and tokens, and the report shows, for every row, how many questions went unanswered
+and why, plus accuracy *when answered*. The same retry is available to API users as `"grow_on_truncation": true`.
+
+**Does review help or hurt?** For `verify`/`agents` each row records whether the *draft* was right before review. The report then
+says how many right drafts review overruled and how many wrong ones it repaired, split by evidence: the arithmetic checker
+(ground truth) versus reviewer opinion only. It warns when review made answers worse. `revise_when` (request field) and the
+modes `verify:agreement` and `verify:tool` restrict when a draft may be overruled: `agreement` needs the checker or two
+different reviewers to agree, `tool` only the checker. Concerns are still reported, just not acted on. Compare them in one run:
+`--modes verify,verify:agreement,verify:tool`.
+
+In the web page the *Review may overrule* selector sets this per request, and the workflow panel says when concerns were raised but the answer was left unchanged.
+
+**Independent judge.** `--max-providers 2` makes consensus/debate use two answerers, leaving a third provider free to judge a
+debate it did not take part in (the report shows `judge also wrote an answer in N`; with all providers answering, that is every time).
+
+**Which provider should I prefer?** The report ends with a suggested `MIE_PREFER=...` and `JUDGE_PROVIDER=...` from the single-provider
+results, and says when the top two are within each other's confidence interval.
+
+**Difficulty.** `--hard-level 2|3` uses longer numbers, strings and lists (level 1 is frozen: its questions are byte-identical
+across versions so old results stay comparable). Use it when the best provider already scores about 90%: a mode cannot show it
+helps if there is almost nothing left to fix.
+
+**Why did a mode win or lose?** `python -m mie.evaluate --explain eval-report.json [--only verify]` works offline on a saved
+report and lists, question by question, what a mode fixed or broke compared with the best single provider: the question, the
+gold answer, both answers, and whether the draft was revised or the judge fell back. Look at the broken ones before drawing
+conclusions from the accuracy numbers.
+
 It uses real quota (it prints an estimate and asks first). Before the run it sends one tiny request to each provider and
 skips the ones that would waste it (bad key, no credits, wrong model id, or slower than 25 s); `--providers` picks a subset,
-`--no-preflight` skips the check, and `--max-tokens` raises the reply budget for reasoning models. Small models and a small question set give noisy
+`--no-preflight` skips the check, and `--max-tokens` raises the reply budget for reasoning models. The report shows 95% confidence intervals, a sign-test p-value
+for each mode against the best single provider, tokens per question, and what happened *inside* each mode: how often the judge
+really judged versus fell back to "most similar answer", how many drafts went unreviewed, how many calls ran out of tokens. If
+the judge keeps falling back, the "consensus" number is measuring something else, and the report says so. Small models and a small question set give noisy
 results: treat differences of a few points as noise.
 
 ## API
 - `GET /api/health`, `GET /api/providers` (status and usage; never includes keys), `GET /api/providers/{name}/models`
 - `GET /api/metrics`, `GET /api/runs`, `GET /api/runs/{id}`, `POST /api/purge` `{"all": true}` or `{"older_than_days": N}`
+- `POST /api/chat/stream`: same body, answered as server-sent events (see above)
 - `POST /api/chat` with `{prompt | messages, system?, mode: "single"|"multi"|"consensus"|"auto"|"verify"|"agents"|"debate",
   providers?, privacy?: "any"|"no-training", max_providers?, rounds? (1-3), max_calls? (2-20), temperature?, max_tokens?}`.
+  `grow_on_truncation: true` retries once with double the tokens when a model runs out before answering. `revise_when: "any"|"agreement"|"tool"` controls when verify/agents may overrule a draft.
   Response: `answer`, `results[]`, `routing`, `consensus` and `workflow` (stages, budget, warnings; when applicable), `calls`, `skipped`.
 
 If `APP_TOKEN` is set, send `Authorization: Bearer <token>`.
@@ -151,6 +208,9 @@ people or web pages reaching the port, secrets typed into prompts, and hostile t
   requests carrying a foreign `Origin` are refused (a malicious web page cannot POST to your localhost server). No CORS
   headers are sent. The UI is served with a strict CSP (`default-src 'none'`, scripts and styles only from the
   server itself, no inline code), `X-Frame-Options: DENY` and `nosniff`.
+- **Connections and proxies:** at most `MIE_MAX_CONNECTIONS` open connections (each holds a thread), a 10 s limit to send a request
+  line and headers, and `X-Forwarded-For` is only believed with `MIE_TRUST_PROXY=1`, counted from the right
+  (`MIE_TRUSTED_PROXIES`) so a client-written first entry cannot dodge the rate limit or lockout.
 - **Rate limits:** per client address, `MIE_RATE_LIMIT` (all API) and `MIE_CHAT_RATE_LIMIT` (chat), with a small burst so
   a leaked token cannot drain your quotas quickly; `MIE_MAX_CONCURRENT` caps simultaneous chats (503 when full).
 - **Sensitive-data filter:** before anything is sent to a provider, every prompt, system prompt and history message is

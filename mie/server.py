@@ -2,19 +2,23 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hmac
 import json
 import logging
+import sys
+import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from mie.calls import REQUEST_ID
+from mie.cache import DEDUP_WAIT_S, ResponseCache
+from mie.calls import REQUEST_ID, add_observer, list_models_tracked
 from mie.orchestrator import run_chat
 from mie.providers.base import Provider, ProviderError
-from mie.schemas import ChatRequest, ValidationError
+from mie.schemas import ChatRequest, ChatResponse, ValidationError
 from mie.security import Security
 from mie.telemetry import Telemetry
 
@@ -33,34 +37,67 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, addr, providers: dict[str, Provider], token: str = "", telemetry: Telemetry | None = None,
-                 security: Security | None = None):
+                 security: Security | None = None, cache: ResponseCache | None = None):
         super().__init__(addr, Handler)
-        self.providers, self.token, self.telemetry = providers, token, telemetry
+        self.providers, self.token, self.telemetry, self.cache = providers, token, telemetry, cache
         self.security = security or Security()
         self.security.bind(self.server_port)
+        self._conn_slots = threading.BoundedSemaphore(self.security.max_connections)
+
+    # One thread per connection: cap them, so idle or slow clients cannot pin an unbounded number of threads.
+    def process_request(self, request, client_address) -> None:
+        if not self._conn_slots.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nConnection: close\r\n"
+                                b"Content-Length: 0\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._conn_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_slots.release()
+
+    def handle_error(self, request, client_address) -> None:
+        """Replace the stdlib behaviour of printing a full traceback to stderr for every bad connection."""
+        exc = sys.exc_info()[1]
+        log.warning("connection error: %s", type(exc).__name__)
 
 
 class Handler(BaseHTTPRequestHandler):
     server: Server
     server_version = "mie"
     sys_version = ""
-    timeout = 30  # idle socket timeout: stops slow-loris style connections from holding threads
+    timeout = 10        # waiting for the request line and headers: short, so idle connections free their thread quickly
+    BODY_TIMEOUT = 30   # reading an (up to 1 MB) body may legitimately take longer
 
     def log_message(self, fmt, *args):  # request line only; never bodies or query strings
-        log.info("%s %s", self.command, self.path.split("?")[0])
+        # `command`/`path` do not exist yet when a connection times out before sending a request line
+        log.info("%s %s", getattr(self, "command", "-"), getattr(self, "path", "-").split("?")[0])
 
     # -- helpers --------------------------------------------------------
+    def _security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("X-Frame-Options", "DENY")
+
     def _send(self, status: int, body: bytes, ctype: str = "application/json", headers: dict | None = None) -> None:
         self.send_response(status)
         for k, v in (headers or {}).items():
             self.send_header(k, v)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
-        self.send_header("X-Frame-Options", "DENY")
+        self._security_headers()
         if ctype.startswith("text/html"):
             self.send_header("Content-Security-Policy", CSP)
         self.end_headers()
@@ -158,6 +195,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(503, "persistence is disabled")
             if path == "/api/metrics":
                 m = tel.metrics(num("hours", 24, 1, 24 * 365))
+                m["cache"] = self.server.cache.stats() if self.server.cache else {"enabled": False}
                 if query.get("format", [""])[0] == "prometheus":
                     return self._send(200, tel.prometheus(m).encode(), "text/plain; version=0.0.4; charset=utf-8")
                 return self._json(200, m)
@@ -172,7 +210,7 @@ class Handler(BaseHTTPRequestHandler):
             if p is None:
                 return self._error(404, "provider not configured")
             try:
-                models = asyncio.run(p.list_models())
+                models = asyncio.run(list_models_tracked(p))
             except ProviderError as e:
                 return self._error(502, f"{e.kind}: {e}")
             return self._json(200, {"provider": p.name, "models": models})
@@ -180,14 +218,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post(self) -> None:
         path = self.path.split("?")[0].rstrip("/")
-        if path not in ("/api/chat", "/api/purge"):
+        if path not in ("/api/chat", "/api/chat/stream", "/api/purge"):
             return self._error(404, "not found")
-        if not self._gate(path, needs_auth=True, chat=path == "/api/chat"):
+        if not self._gate(path, needs_auth=True, chat=path != "/api/purge"):
             return
+        raw = self._read_body()
+        if raw is None:
+            return
+        if path == "/api/purge":
+            return self._purge(raw)
+        self._chat(raw, stream=path == "/api/chat/stream")
+
+    def _read_body(self) -> bytes | None:
+        """Read the request body (bounded). Sends the error response itself and returns None when it cannot."""
         try:
             length = int(self.headers.get("Content-Length", ""))
         except ValueError:
-            return self._error(411, "Content-Length required")
+            self._error(411, "Content-Length required")
+            return None
         if not 0 < length <= MAX_BODY:
             self.close_connection = True
             remaining = min(length, 4 * MAX_BODY)  # drain a bounded amount so the client can read our 413
@@ -196,44 +244,134 @@ class Handler(BaseHTTPRequestHandler):
                 if not chunk:
                     break
                 remaining -= len(chunk)
-            return self._error(413, "body too large or empty")
-        raw = self.rfile.read(length)
-        if path == "/api/purge":
-            return self._purge(raw)
+            self._error(413, "body too large or empty")
+            return None
+        self.connection.settimeout(self.BODY_TIMEOUT)
+        return self.rfile.read(length)
+
+    def _parse_chat(self, raw: bytes) -> tuple[ChatRequest, list[dict], int] | None:
+        """Validate the body and screen it for secrets. Returns (request, findings, masked count) or None after an error reply."""
         try:
             req = ChatRequest.from_json(json.loads(raw))
         except (ValueError, UnicodeDecodeError, RecursionError) as e:  # JSONDecodeError and ValidationError are ValueErrors
-            return self._error(422, str(e) if isinstance(e, ValidationError) else "invalid JSON")
+            self._error(422, str(e) if isinstance(e, ValidationError) else "invalid JSON")
+            return None
         if not self.server.providers:
-            return self._error(503, "no providers configured - see .env.example")
-
+            self._error(503, "no providers configured - see .env.example")
+            return None
         sec = self.server.security
         findings, masked = sec.check_request(req)
         if findings and sec.sensitive_mode == "block":
-            return self._error(422, "request contains what looks like secrets or card numbers; nothing was sent to any "
-                                    "provider. Remove them, or resend with \"allow_sensitive\": true if this is intended.",
-                               findings=findings)
+            self._error(422, "request contains what looks like secrets or card numbers; nothing was sent to any "
+                             "provider. Remove them, or resend with \"allow_sensitive\": true if this is intended.",
+                        findings=findings)
+            return None
+        return req, findings, masked
+
+    # -- progress streaming (server-sent events) -------------------------------------
+    _stream_alive = False
+
+    def _begin_stream(self, rid: str, mode: str) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("X-Accel-Buffering", "no")        # tell nginx not to hold events back
+        self.send_header("X-Request-Id", rid)
+        self._security_headers()
+        self.end_headers()
+        self.close_connection = True                        # the body ends when we close; no Content-Length
+        self._stream_alive = True
+        self._sse("start", {"request_id": rid, "mode": mode})
+
+    def _sse(self, event: str, data: dict) -> None:
+        if not self._stream_alive:
+            return
+        try:
+            self.wfile.write(f"event: {event}\ndata: {json.dumps(data)}\n\n".encode())
+            self.wfile.flush()
+        except OSError:                                      # the client left; the request still finishes, we just stop writing
+            self._stream_alive = False
+
+    def _run_chat(self, req: ChatRequest, stream: bool = False) -> tuple[ChatResponse, str, int] | None:
+        """Run the request under the concurrency cap. Returns (response, request id, milliseconds) or None after a 503."""
+        sec = self.server.security
         if not sec.slots.acquire(blocking=False):
-            return self._retry(503, "too many concurrent requests", 1)
+            self._retry(503, "too many concurrent requests", 1)
+            return None
+        unsubscribe = None
         try:
             rid = uuid.uuid4().hex[:12]
             REQUEST_ID.set(rid)
+            if stream:
+                self._begin_stream(rid, req.mode)
+                # Progress = one event per provider attempt of THIS request: timings and outcome only, never answer text.
+                unsubscribe = add_observer(lambda ev: ev.request_id == rid and self._sse(
+                    "call", {"provider": ev.provider, "ok": ev.ok, "latency_ms": ev.latency_ms, "error_kind": ev.error_kind}))
             start = time.monotonic()
             resp = asyncio.run(run_chat(req, self.server.providers))
-            ms = int((time.monotonic() - start) * 1000)
+            return resp, rid, int((time.monotonic() - start) * 1000)
         finally:
+            if unsubscribe:
+                unsubscribe()
             sec.slots.release()
+
+    def _obtain(self, req: ChatRequest, stream: bool) -> tuple[ChatResponse, str, int, str | None] | None:
+        """Get a response: from the cache, from an identical request already running, or by running it.
+        Returns (response, request id, ms, cache state: hit|dedup|miss|None) or None after an error reply."""
+        cache = self.server.cache
+        key = cache.key(req) if cache is not None and cache.cacheable(req) else None
+        flight, leader = None, False
+        if key:
+            hit = cache.get(key)
+            if hit is not None:
+                rid = uuid.uuid4().hex[:12]
+                if stream:
+                    self._begin_stream(rid, req.mode)
+                return hit, rid, 0, "hit"
+            if not stream:                                   # identical requests running now share one run
+                flight, leader = cache.begin(key)
+                if not leader:
+                    shared = flight.wait(DEDUP_WAIT_S)
+                    if shared is not None:
+                        return dataclasses.replace(shared, calls=0, tokens=0), uuid.uuid4().hex[:12], 0, "dedup"
+                    key, flight = None, None                 # the other run failed: do our own, uncached
+        resp = None
+        try:
+            ran = self._run_chat(req, stream)
+            if ran is None:
+                return None
+            resp = ran[0]
+            if key and (stream or leader):
+                cache.put(key, resp)
+            return ran[0], ran[1], ran[2], "miss" if key else None
+        finally:
+            if flight is not None and leader:
+                cache.finish(key, flight, resp)
+
+    def _chat(self, raw: bytes, stream: bool = False) -> None:
+        parsed = self._parse_chat(raw)
+        if parsed is None:
+            return
+        req, findings, masked = parsed
+        outcome = self._obtain(req, stream)
+        if outcome is None:
+            return
+        resp, rid, ms, cache_state = outcome
         if self.server.telemetry:
             try:
-                self.server.telemetry.record_run(req, resp, rid, ms)
+                self.server.telemetry.record_run(req, resp, rid, ms, cache_state)
             except Exception:  # persistence problems must never fail the user's request
                 log.error("could not record run")
-        log.info("chat rid=%s mode=%s calls=%d ms=%d answered=%s masked=%d", rid, resp.mode, resp.calls, ms,
-                 resp.answer is not None, masked)
+        log.info("chat rid=%s mode=%s calls=%d ms=%d answered=%s masked=%d cache=%s stream=%s", rid, resp.mode, resp.calls, ms,
+                 resp.answer is not None, masked, cache_state, stream)
         body = {**resp.to_dict(), "request_id": rid}
+        if cache_state:
+            body["cache"] = cache_state
         if masked:
             body["sensitive_masked"] = [{"kind": f["kind"], "where": f["where"]} for f in findings]
-        self._json(200, body, headers={"X-Request-Id": rid})
+        if stream:
+            self._sse("done", body)
+        else:
+            self._json(200, body, headers={"X-Request-Id": rid})
 
     def _purge(self, raw: bytes) -> None:
         tel = self.server.telemetry
@@ -250,4 +388,6 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError
         except (ValueError, AttributeError, RecursionError):
             return self._error(422, "send {\"all\": true} or {\"older_than_days\": N}")
-        self._json(200, {"deleted": tel.store.purge(cutoff)})
+        deleted = tel.store.purge(cutoff)
+        cleared = self.server.cache.clear() if (self.server.cache and cutoff is None) else 0   # "delete everything" includes cached answers
+        self._json(200, {"deleted": deleted, "cache_cleared": cleared})

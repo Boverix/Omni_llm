@@ -24,4 +24,16 @@
 - Failure kinds are defined in `openai_compat._error_from_response` and acted on in `ProviderHealth.record_failure`; a new kind
   needs both, plus `calls.RETRYABLE` if retryable, plus a hint in `smoke.HINTS`.
 - Run `python -m mie.smoke` after changing any endpoint, model id or adapter behaviour (needs real keys; offline tests cannot prove it).
-- Roadmap: Phases 1-3 done; Phase 4: sqlite, quotas, metrics, security done; remaining: cache, streaming, deployment docs.
+- Anything that parses text from a provider (`consensus._extract_json`, `agents.parse_agent_json`, the adapter) must be linear-time,
+  bounded and raise only ordinary exceptions; `tests/test_hardening.py` holds the hostile-input regressions. Regexes over user
+  text need a timing test (a JWT pattern was quadratic).
+- A new setting must be added to `docs/CONFIGURATION.md` (`tests/test_docs.py` fails otherwise) and `.env.example`.
+- Never let tests create `mie.db` in the repo: CLI tests set `MIE_DB=off` (see `tests/__init__.py`).
+- `evalgen` level 1 is frozen (pinned by hash in `tests/test_evalgen.py`): change difficulty only through new levels.
+- When a text replacement in a script "should have" applied, check it did (an unmatched `str.replace` is silent): twice a missing
+  `--repeat` check and `--explain` branch went unnoticed until a test exercised the CLI path.
+- A reviewer model can be wrong and overrule a right draft: any change to `verify`/`agents` is judged by `review fixed N, broke M` from
+  `python -m mie.evaluate`, not by how plausible it sounds. Routing order for ties is `MIE_PREFER`, then alphabetical.
+- Evaluation claims need the diagnostics (`judge decided N/M`) and the paired fixed/broke numbers, never accuracy alone.
+- Roadmap: Phases 1-4 complete. Ideas not done: token-by-token streaming (needs provider SSE in the adapter), provider-native
+  JSON mode (unverified per provider), more non-arithmetic evaluation categories.

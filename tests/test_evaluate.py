@@ -65,7 +65,7 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(bad.close)
         ok.json(200, {"choices": [{"message": {"content": "ANSWER: 391"}, "finish_reason": "stop"}], "usage": {"total_tokens": 3}})
         bad.json(402, {"error": {"message": "Insufficient credits"}})
-        env = {"MIE_ENV_FILE": "/nonexistent",
+        env = {"MIE_ENV_FILE": "/nonexistent", "MIE_DB": "off",
                "GEMINI_API_KEY": "k", "GEMINI_MODEL": "m", "GEMINI_BASE_URL": ok.url,
                "OPENROUTER_API_KEY": "k", "OPENROUTER_MODEL": "m", "OPENROUTER_BASE_URL": bad.url,
                "GROQ_API_KEY": "k", "GROQ_MODEL": "m", "GROQ_BASE_URL": ok.url}
@@ -95,7 +95,7 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         up = FakeUpstream()
         self.addCleanup(up.close)
         up.json(200, {"choices": [{"message": {"content": "ANSWER: 1"}}]})
-        env = {"MIE_ENV_FILE": "/nonexistent", "GEMINI_API_KEY": "k", "GEMINI_MODEL": "m", "GEMINI_BASE_URL": up.url}
+        env = {"MIE_ENV_FILE": "/nonexistent", "MIE_DB": "off", "GEMINI_API_KEY": "k", "GEMINI_MODEL": "m", "GEMINI_BASE_URL": up.url}
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(io.StringIO()):
             ev.main(["--limit", "1", "--modes", "", "--yes", "--no-preflight", "--max-tokens", "1500", "--out", str(Path(d, "r.json"))])
         self.assertEqual(__import__("json").loads(up.requests[-1]["body"])["max_tokens"], 1500)

@@ -1,6 +1,7 @@
 """Request-level protections: host/origin checks, rate limiting, auth lockout, concurrency cap."""
 from __future__ import annotations
 
+import ipaddress
 import threading
 import time
 from collections import deque
@@ -83,6 +84,8 @@ class Security:
     extra_hosts: set[str] = field(default_factory=set)
     known_secrets: frozenset = frozenset()
     trust_proxy: bool = False
+    trusted_proxies: int = 1           # reverse proxies in front of this server (entries to count from the right)
+    max_connections: int = 64          # simultaneous open connections (each one holds a thread)
     auth_max_failures: int = 5
     auth_lockout: float = 300
 
@@ -112,9 +115,22 @@ class Security:
         return urlparse(origin).netloc.lower() == (host_header or "").lower()
 
     def client_key(self, peer_ip: str, forwarded: str | None) -> str:
-        if self.trust_proxy and forwarded:
-            return forwarded.split(",")[0].strip()[:64]
-        return peer_ip
+        """Address used for rate limiting and lockout.
+
+        X-Forwarded-For is only believed when MIE_TRUST_PROXY=1, and then only its RIGHT-hand entries: a proxy appends the
+        address it saw, so everything to the left was written by the client and can be forged. With N trusted proxies the
+        client is the Nth entry from the right. Anything that is not a valid IP address, or a chain that is shorter than
+        expected, falls back to the real peer address.
+        """
+        if not (self.trust_proxy and forwarded):
+            return peer_ip
+        hops = [h.strip() for h in forwarded.split(",") if h.strip()]
+        if len(hops) < self.trusted_proxies:
+            return peer_ip
+        try:
+            return str(ipaddress.ip_address(hops[-self.trusted_proxies]))
+        except ValueError:
+            return peer_ip
 
     def check_request(self, req: ChatRequest) -> tuple[list[dict], int]:
         """Scan every text field. Returns (findings without values, number masked). May modify `req` in mask mode."""
@@ -159,7 +175,8 @@ def from_env(env: dict[str, str]) -> Security:
         max_concurrent=max(1, num("MIE_MAX_CONCURRENT", 8)),
         sensitive_mode=mode if mode in ("block", "mask", "off") else "block",
         extra_hosts={h.strip().lower() for h in env.get("MIE_ALLOWED_HOSTS", "").split(",") if h.strip()},
-        known_secrets=secrets, trust_proxy=env.get("MIE_TRUST_PROXY", "") == "1")
+        known_secrets=secrets, trust_proxy=env.get("MIE_TRUST_PROXY", "") == "1",
+        trusted_proxies=max(1, num("MIE_TRUSTED_PROXIES", 1)), max_connections=max(1, num("MIE_MAX_CONNECTIONS", 64)))
 
 
 def startup_problems(env: dict[str, str], host: str, env_file: str | None = None) -> tuple[list[str], list[str]]:

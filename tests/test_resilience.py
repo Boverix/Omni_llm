@@ -372,7 +372,7 @@ class SmokeTests(unittest.IsolatedAsyncioTestCase):
 
     def test_list_models_option(self):
         self.up.json(200, {"data": [{"id": "vendor/model-a:free"}, {"id": "vendor/model-b"}, {"id": "Other/Free-Thing"}]})
-        env = {"MIE_ENV_FILE": "/nonexistent", "OPENROUTER_API_KEY": "k", "OPENROUTER_MODEL": "m", "OPENROUTER_BASE_URL": self.up.url}
+        env = {"MIE_ENV_FILE": "/nonexistent", "MIE_DB": "off", "OPENROUTER_API_KEY": "k", "OPENROUTER_MODEL": "m", "OPENROUTER_BASE_URL": self.up.url}
         with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(io.StringIO()) as out, \
                 contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(smoke.main(["--list", "openrouter"]), 0)
@@ -427,7 +427,7 @@ class SmokeTests(unittest.IsolatedAsyncioTestCase):
     def test_smoke_main_suppresses_duplicate_log_lines_and_restores_level(self):
         import logging
         self.up.json(401, {"error": {"message": "bad"}})
-        env = {"MIE_ENV_FILE": "/nonexistent", "GROQ_API_KEY": "k", "GROQ_MODEL": "m", "GROQ_BASE_URL": self.up.url}
+        env = {"MIE_ENV_FILE": "/nonexistent", "MIE_DB": "off", "GROQ_API_KEY": "k", "GROQ_MODEL": "m", "GROQ_BASE_URL": self.up.url}
         before = logging.getLogger("mie").level
         with self.assertNoLogs("mie", level="WARNING"):
             with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(io.StringIO()):
@@ -460,7 +460,7 @@ class SmokeTests(unittest.IsolatedAsyncioTestCase):
 
     def test_main_end_to_end(self):
         self.ok_reply()
-        env = {"MIE_ENV_FILE": "/nonexistent", "GROQ_API_KEY": "k", "GROQ_MODEL": "m", "GROQ_BASE_URL": self.up.url}
+        env = {"MIE_ENV_FILE": "/nonexistent", "MIE_DB": "off", "GROQ_API_KEY": "k", "GROQ_MODEL": "m", "GROQ_BASE_URL": self.up.url}
         with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(smoke.main(["--no-models"]), 0)
         self.assertIn("groq", out.getvalue())
@@ -473,7 +473,7 @@ class SmokeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("GROQ_API_KEY", out.getvalue())
         with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(smoke.main(["--providers", "nope"]), 2)
-        with mock.patch.dict(os.environ, {"MIE_ENV_FILE": "/nonexistent"}, clear=True), contextlib.redirect_stderr(io.StringIO()):
+        with mock.patch.dict(os.environ, {"MIE_ENV_FILE": "/nonexistent", "MIE_DB": "off"}, clear=True), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(smoke.main([]), 2)
 
 

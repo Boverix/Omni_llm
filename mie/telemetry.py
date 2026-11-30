@@ -14,11 +14,14 @@ from mie.schemas import ChatRequest, ChatResponse
 from mie.store import Store
 
 PURGE_EVERY_S = 6 * 3600
+RESYNC_S = 30.0   # how often usage totals are re-read from the database (other processes also record into it)
 
 
-def summarize(resp: ChatResponse) -> dict:
+def summarize(resp: ChatResponse, cache_state: str | None = None) -> dict:
     """Content-free outcome summary of a response (safe to persist without content storage)."""
     meta: dict = {}
+    if cache_state:
+        meta["cache"] = cache_state
     if resp.routing:
         prof = resp.routing.get("profile", {})
         meta["task_kinds"], meta["complexity"] = prof.get("kinds"), prof.get("complexity")
@@ -33,8 +36,10 @@ def summarize(resp: ChatResponse) -> dict:
 
 
 class Telemetry:
-    def __init__(self, store: Store, retention_days: int | None = None, tracker: UsageTracker | None = None):
-        self.store, self.retention_days = store, retention_days
+    def __init__(self, store: Store, retention_days: int | None = None, tracker: UsageTracker | None = None,
+                 resync_seconds: float = RESYNC_S):
+        self.store, self.retention_days, self.resync_seconds = store, retention_days, resync_seconds
+        self._last_sync = time.monotonic()
         self.tracker = tracker or UsageTracker()
         self.tracker.seed(store)
         self._last_purge = 0.0
@@ -44,9 +49,20 @@ class Telemetry:
     def attach(self, providers: dict[str, Provider]) -> None:
         """Hook quota probes into each provider and start observing calls. Idempotent."""
         for name, p in providers.items():
-            p.health.usage_probe = lambda n=name: self.tracker.usage(n)
+            p.health.usage_probe = lambda n=name: self._usage(n)
         if self._detach is None:
             self._detach = add_observer(self.on_call)
+
+    def _usage(self, provider: str) -> dict:
+        """Current counters. Calls made by OTHER processes (smoke, evaluate, a second server) are only in the database,
+        so the totals are rebuilt from it every `resync_seconds`."""
+        if time.monotonic() - self._last_sync >= self.resync_seconds:
+            self._last_sync = time.monotonic()
+            try:
+                self.tracker.seed(self.store)
+            except Exception:   # a locked or closed database must never break a request
+                pass
+        return self.tracker.usage(provider)
 
     def detach(self) -> None:
         if self._detach:
@@ -57,11 +73,12 @@ class Telemetry:
         self.tracker.record(ev.provider, (ev.usage or {}).get("total_tokens"), ev.ts)
         self.store.add_call(ev)
 
-    def record_run(self, req: ChatRequest, resp: ChatResponse, request_id: str, latency_ms: int) -> None:
+    def record_run(self, req: ChatRequest, resp: ChatResponse, request_id: str, latency_ms: int,
+                   cache_state: str | None = None) -> None:
         question = "\n".join(f"[{m.role}] {m.content}" for m in req.to_messages())
         self.store.add_run(request_id=request_id, mode=resp.mode, requested_mode=resp.requested_mode or req.mode,
                            ok=resp.answer is not None or bool(resp.results and any(r.ok for r in resp.results)),
-                           calls=resp.calls, latency_ms=latency_ms, privacy=req.privacy, meta=summarize(resp),
+                           calls=resp.calls, latency_ms=latency_ms, privacy=req.privacy, meta=summarize(resp, cache_state),
                            prompt=question, answer=resp.answer, report=resp.to_dict())
         self.maybe_purge()
 
@@ -74,7 +91,7 @@ class Telemetry:
     def metrics(self, hours: float = 24) -> dict:
         m = self.store.metrics(time.time() - hours * 3600)
         for p in m["providers"]:
-            p["usage_today"] = self.tracker.usage(p["provider"])
+            p["usage_today"] = self._usage(p["provider"])
         m["window_hours"] = hours
         m["content_stored"] = self.store.store_content
         return m
