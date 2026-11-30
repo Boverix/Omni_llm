@@ -5,7 +5,7 @@ import logging
 import os
 import random
 
-from mie.calls import _call, _fan_out, judge_results
+from mie.calls import Budget, _call, _fan_out, judge_results, total_tokens
 from mie.providers.base import Provider
 from mie.routing import classify, rank
 from mie.schemas import ChatRequest, ChatResponse, ProviderResult
@@ -31,34 +31,37 @@ async def run_chat(
         resp.requested_mode, resp.routing, resp.skipped = req.mode, base["routing"], routing.excluded
         return resp
 
+    counter = Budget(10**6)   # only counts: how many provider requests this chat really made (retries included)
+
     if mode == "single":
         results: list[ProviderResult] = []
         for p in usable:  # ranked order = failover order
-            r = await _call(p, req, timeout)
+            r = await _call(p, req, timeout, budget=counter)
             results.append(r)
             if r.ok:
                 break
         ok = next((r for r in results if r.ok), None)
         return ChatResponse(mode, ok.text if ok else None, results, [r.provider for r in results],
-                            calls=len(results), **base)
+                            calls=counter.used, tokens=total_tokens(results), **base)
 
     k = req.max_providers or (DEFAULT_CONSENSUS if mode == "consensus" else DEFAULT_MULTI)
     chosen, spare = usable[:k], usable[k:]
-    results = await _fan_out(chosen, req, timeout)
+    results = await _fan_out(chosen, req, timeout, counter)
     attempted = [p.name for p in chosen]
 
     if mode == "multi":
-        return ChatResponse(mode, None, results, attempted, calls=len(results), **base)
+        return ChatResponse(mode, None, results, attempted, calls=counter.used, tokens=total_tokens(results), **base)
 
     # consensus: one bounded top-up round so the judge has at least two answers to compare
     missing = 2 - sum(r.ok for r in results)
     if missing > 0 and spare:
         extra = spare[:missing]
-        results += await _fan_out(extra, req, timeout)
+        results += await _fan_out(extra, req, timeout, counter)
         attempted += [p.name for p in extra]
         spare = spare[missing:]
     report, judge_attempts = await judge_results(  # candidates are already privacy/health filtered
-        req, results, usable, timeout, os.environ.get("JUDGE_PROVIDER") or None, rng)
-    report["judge_attempts"] = [{"provider": a.provider, "ok": a.ok, "error_kind": a.error_kind} for a in judge_attempts]
+        req, results, usable, timeout, os.environ.get("JUDGE_PROVIDER") or None, rng, counter)
+    report["judge_attempts"] = [{"provider": a.provider, "ok": a.ok, "error_kind": a.error_kind,
+                                 "tokens": total_tokens([a])} for a in judge_attempts]
     return ChatResponse(mode, report["final_answer"], results, attempted, consensus=report,
-                        calls=len(results) + len(judge_attempts), **base)
+                        calls=counter.used, tokens=total_tokens(results) + total_tokens(judge_attempts), **base)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import dataclasses
 import logging
 import random
 import time
@@ -52,6 +53,41 @@ def _emit(ev: CallEvent) -> None:
             fn(ev)
         except Exception:  # an observer must never break a request
             log.exception("call observer failed")
+
+
+GROW_CAP = 8192   # largest max_tokens an internal (judge/reviewer) call is retried with
+
+
+def total_tokens(results) -> int:
+    """Sum of reported token usage over provider results (unreported counts as 0)."""
+    return sum(int((getattr(r, "usage", None) or {}).get("total_tokens") or 0) for r in results)
+
+
+async def _call_grow(p: Provider, req: ChatRequest, timeout: float, budget: "Budget | None" = None) -> ProviderResult:
+    """_call, plus one retry with a doubled token budget when the model ran out of tokens before answering.
+
+    Reasoning models spend max_tokens on hidden thinking; for calls we size ourselves (judge, reviewers) a too-small budget
+    must not silently turn into a failed review. The retry is a real call: it is charged to the budget and counted in quotas.
+    """
+    res = await _call(p, req, timeout, budget=budget)
+    if res.error_kind == "truncated" and req.max_tokens < GROW_CAP:
+        res = await _call(p, dataclasses.replace(req, max_tokens=min(GROW_CAP, req.max_tokens * 2)), timeout, budget=budget)
+    return res
+
+
+async def list_models_tracked(p: Provider, timeout: float = 15.0) -> list[str]:
+    """provider.list_models(), reported to call observers so the request counts towards quotas and metrics.
+
+    Deliberately NOT charged to the provider's health: a provider without a /models endpoint is still a working provider.
+    """
+    start = time.monotonic()
+    try:
+        names = await p.list_models(timeout)
+    except ProviderError as e:
+        _emit(CallEvent(p.name, p.model, False, int((time.monotonic() - start) * 1000), error_kind=e.kind))
+        raise
+    _emit(CallEvent(p.name, p.model, True, int((time.monotonic() - start) * 1000)))
+    return names
 
 
 class Budget:
@@ -118,6 +154,18 @@ async def judge_results(
     req: ChatRequest, results: list[ProviderResult], pool: list[Provider], timeout: float,
     preferred: str | None, rng: random.Random | None, budget: "Budget | None" = None,
 ) -> tuple[dict, list[ProviderResult]]:
+    """Consolidate responses. The report's `judge_calls` counts every attempt made, retries and token-growth retries included."""
+    budget = budget or Budget(10**6)
+    used_before = budget.used
+    report, attempts = await _judge_inner(req, results, pool, timeout, preferred, rng, budget)
+    report["judge_calls"] = budget.used - used_before
+    return report, attempts
+
+
+async def _judge_inner(
+    req: ChatRequest, results: list[ProviderResult], pool: list[Provider], timeout: float,
+    preferred: str | None, rng: random.Random | None, budget: "Budget",
+) -> tuple[dict, list[ProviderResult]]:
     """Consolidate responses. Returns (consensus report, judge attempts)."""
     ok = [r for r in results if r.ok]
     texts = [r.text for r in ok]
@@ -144,7 +192,7 @@ async def judge_results(
                             temperature=0.0, max_tokens=2048)
     participants = {r.provider for r in ok}
     for j in cons.judge_order(pool, participants, preferred)[:2]:  # at most two judge attempts
-        res = await _call(j, judge_req, timeout, budget=budget)
+        res = await _call_grow(j, judge_req, timeout, budget=budget)
         attempts.append(res)
         if not res.ok:
             continue

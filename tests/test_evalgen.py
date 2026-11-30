@@ -94,7 +94,8 @@ class PairedReportTests(unittest.IsolatedAsyncioTestCase):
         for name, flags in rows_by_config.items():
             rows = [{"id": f"q{i}", "category": "a" if i % 2 else "b", "correct": f, "answered": True, "calls": 1,
                      "latency_s": 1.0, "answer": ""} for i, f in enumerate(flags)]
-            out[name] = {"accuracy": sum(flags) / len(flags), "answered": len(flags), "questions": len(flags),
+            out[name] = {"accuracy": sum(flags) / len(flags), "ci95": [0.0, 1.0], "answered": len(flags), "questions": len(flags),
+                         "diagnostics": ev._diagnostics(rows),
                          "calls": len(flags) * (1 if name.startswith("single") else 4), "avg_latency_s": 1.0, "rows": rows,
                          "by_category": {c: sum(r["correct"] for r in rows if r["category"] == c) / sum(1 for r in rows if r["category"] == c)
                                          for c in ("a", "b")}}
@@ -104,7 +105,7 @@ class PairedReportTests(unittest.IsolatedAsyncioTestCase):
         rep = self.report({"single:x": [1, 1, 0, 0, 1], "single:y": [1, 0, 0, 0, 0], "consensus": [1, 0, 1, 0, 1]})
         self.assertEqual(ev.paired(rep, "consensus", "single:x"), {"fixed": 1, "broke": 1, "same_right": 2, "same_wrong": 1})
         text = ev.format_table(rep)
-        self.assertIn("fixed 1, broke 1 (net +0 of 5)", text)
+        self.assertIn("fixed 1, broke 1 (net +0 of 5; sign test p=1.00)", text)
         self.assertIn("best single provider (single:x", text)
         self.assertIn("accuracy by category", text)
         self.assertIn("4.0 calls/question vs 1.0", text)
@@ -136,7 +137,7 @@ class MainOptionTests(unittest.TestCase):
         up = FakeUpstream()
         self.addCleanup(up.close)
         up.json(200, {"choices": [{"message": {"content": upstream_text}}]})
-        env = {"MIE_ENV_FILE": "/nonexistent", "GEMINI_API_KEY": "k", "GEMINI_MODEL": "m", "GEMINI_BASE_URL": up.url}
+        env = {"MIE_ENV_FILE": "/nonexistent", "MIE_DB": "off", "GEMINI_API_KEY": "k", "GEMINI_MODEL": "m", "GEMINI_BASE_URL": up.url}
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env, clear=True), \
                 contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
             code = ev.main(["--modes", "", "--yes", "--no-preflight", "--out", str(Path(d, "r.json"))] + extra)

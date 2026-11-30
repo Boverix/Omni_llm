@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from mie.calls import REQUEST_ID
+from mie.calls import REQUEST_ID, list_models_tracked
 from mie.orchestrator import run_chat
 from mie.providers.base import Provider, ProviderError
 from mie.schemas import ChatRequest, ValidationError
@@ -204,7 +204,7 @@ class Handler(BaseHTTPRequestHandler):
             if p is None:
                 return self._error(404, "provider not configured")
             try:
-                models = asyncio.run(p.list_models())
+                models = asyncio.run(list_models_tracked(p))
             except ProviderError as e:
                 return self._error(502, f"{e.kind}: {e}")
             return self._json(200, {"provider": p.name, "models": models})

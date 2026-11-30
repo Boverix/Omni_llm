@@ -10,10 +10,11 @@ from mie.schemas import ProviderResult
 class FakeProvider(Provider):
     """Deterministic in-process provider for orchestrator/API tests."""
     def __init__(self, name, *, text="ok", error: ProviderError | None = None, delay=0.0,
-                 tags=(), privacy="unknown", context_tokens=None):
+                 tags=(), privacy="unknown", context_tokens=None, tokens=None):
         self.name, self.model, self.privacy = name, f"{name}-model", privacy
         self.tags, self.context_tokens, self.last_messages = frozenset(tags), context_tokens, None
         self.history = []
+        self.tokens = tokens
         self.last_timeout = None
         self.health = ProviderHealth()
         self.text, self.error, self.delay, self.calls = text, error, delay, 0
@@ -28,7 +29,8 @@ class FakeProvider(Provider):
         if self.error:
             raise self.error
         text = self.text(messages) if callable(self.text) else self.text
-        return ProviderResult(self.name, self.model, True, text=text, latency_ms=1)
+        return ProviderResult(self.name, self.model, True, text=text, latency_ms=1,
+                              usage={"total_tokens": self.tokens} if self.tokens is not None else {})
 
     async def list_models(self, timeout=15.0):
         return [self.model]

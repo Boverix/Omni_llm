@@ -15,11 +15,12 @@ import sys
 import time
 
 from mie import __version__
-from mie.calls import _call
+from mie.calls import _call, list_models_tracked
 from mie.config import load_env_file
 from mie.providers.base import Provider
 from mie.providers.openai_compat import HTML_MARK
 from mie.providers.registry import build_providers
+from mie.recording import attach_cli_recording
 from mie.schemas import ChatRequest
 
 HINTS = {
@@ -96,7 +97,7 @@ async def _check(p: Provider, timeout: float, check_models: bool) -> dict:
                                "(a trailing '# comment' or stray text?)")
     if check_models:
         try:
-            names = await p.list_models(timeout)
+            names = await list_models_tracked(p, timeout)
             status, listed_id = match_model(names, p.model)
             out["models_listed"] = status in ("exact", "equivalent")
             if status == "needs_full_id":
@@ -163,17 +164,27 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--providers", default="", help="comma list; default: all configured")
     ap.add_argument("--no-models", action="store_true", help="skip the model-list request")
     ap.add_argument("--timeout", type=float, default=None, help="seconds per request, overriding each provider's own timeout")
+    ap.add_argument("--no-record", action="store_true", help="do not record these requests in the usage database (MIE_DB)")
     ap.add_argument("--list", metavar="PROVIDER", help="print the model ids this provider offers, then exit")
     ap.add_argument("--filter", default="", help="with --list: only ids containing this text (case-insensitive)")
     a = ap.parse_args(argv)
     load_env_file(os.environ.get("MIE_ENV_FILE", ".env"))
     providers = build_providers()
+    recording = attach_cli_recording(providers, dict(os.environ), a.no_record)
+    try:
+        return _run(a, providers)
+    finally:
+        if recording:
+            recording.detach()
+
+
+def _run(a: argparse.Namespace, providers: dict) -> int:
     if a.list:
         if a.list not in providers:
             print(f"Not configured: {a.list}", file=sys.stderr)
             return 2
         try:
-            names = asyncio.run(providers[a.list].list_models(a.timeout or 30.0))
+            names = asyncio.run(list_models_tracked(providers[a.list], a.timeout or 30.0))
         except Exception as e:
             print(f"Could not list models: {getattr(e, 'kind', type(e).__name__)}: {e}", file=sys.stderr)
             return 1

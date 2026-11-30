@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass
 
 from mie import consensus as cons
 from mie.agents import (AGENTS, AgentSpec, draft_messages, parse_agent_json, review_messages, wrap)
-from mie.calls import Budget, _call, _fan_out, judge_results
+from mie.calls import Budget, _call, _call_grow, _fan_out, judge_results, total_tokens
 from mie.providers.base import Provider
 from mie.routing import Routing
 from mie.schemas import ChatRequest, ChatResponse, Message, ProviderResult
@@ -51,14 +51,14 @@ class Run:
 
     async def call(self, spec: AgentSpec, messages: list[Message], avoid: set[str] = frozenset(),
                    max_tokens: int | None = None, round_: int | None = None, provider: Provider | None = None,
-                   ) -> tuple[Stage, ProviderResult | None]:
+                   grow: bool = False) -> tuple[Stage, ProviderResult | None]:
         """Run one agent; fail over to at most one other provider. Always records a Stage."""
         cands = [provider] if provider else self.candidates(spec, set(avoid))[:2]
         last_err = "no provider available"
         for p in cands:
             req = ChatRequest(messages=messages, temperature=spec.temperature,
                               max_tokens=max_tokens or self.req.max_tokens)
-            res = await _call(p, req, self.timeout, budget=self.budget)
+            res = await (_call_grow if grow else _call)(p, req, self.timeout, budget=self.budget)
             self.results.append(res)
             if res.ok:
                 st = Stage(spec.name, p.name, True, res.text[:OUTPUT_CAP], res.latency_ms, round=round_)
@@ -73,7 +73,7 @@ class Run:
         return st, None
 
     async def structured(self, spec: AgentSpec, messages: list[Message], avoid=frozenset()) -> tuple[Stage, dict | None]:
-        st, res = await self.call(spec, messages, avoid, max_tokens=1500)
+        st, res = await self.call(spec, messages, avoid, max_tokens=1500, grow=True)
         if not res:
             return st, None
         try:
@@ -250,7 +250,8 @@ def _finish(run: Run, mode: str, answer: str | None, report: dict) -> ChatRespon
     report["budget"] = run.budget.to_dict()
     report["warnings"] = run.warnings
     attempted = list(dict.fromkeys(r.provider for r in run.results))
-    return ChatResponse(mode, answer, run.results, attempted, workflow=report, calls=run.budget.used)
+    return ChatResponse(mode, answer, run.results, attempted, workflow=report, calls=run.budget.used,
+                        tokens=total_tokens(run.results))
 
 
 async def run_workflow(req: ChatRequest, routing: Routing, timeout: float, rng: random.Random | None = None) -> ChatResponse:

@@ -144,6 +144,7 @@ class ChatResponse:
     consensus: dict | None = None
     workflow: dict | None = None
     calls: int = 0  # provider calls made, judge included
+    tokens: int = 0  # total tokens the providers reported for those calls
 
     def to_dict(self) -> dict:
         return asdict(self)
