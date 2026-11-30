@@ -133,12 +133,14 @@ class Store:
             out_p.append(d)
         modes: dict[tuple, dict] = {}
         feat = {"revised": 0, "workflow_runs": 0, "converged": 0, "debate_runs": 0, "tool_mismatches": 0,
-                "judge_participant": 0, "judged": 0, "heuristic_fallbacks": 0}
+                "judge_participant": 0, "judged": 0, "heuristic_fallbacks": 0, "cache_hits": 0, "deduplicated": 0}
         for mode, req_mode, ok, n_calls, lat, meta in runs:
             m = modes.setdefault((mode, req_mode), {"mode": mode, "requested_mode": req_mode, "runs": 0, "answered": 0,
                                                     "calls": 0, "latency": 0})
             m["runs"] += 1; m["answered"] += ok; m["calls"] += n_calls or 0; m["latency"] += lat or 0
             meta = json.loads(meta or "{}")
+            feat["cache_hits"] += meta.get("cache") == "hit"
+            feat["deduplicated"] += meta.get("cache") == "dedup"
             if meta.get("workflow"):
                 feat["workflow_runs"] += 1
                 feat["revised"] += bool(meta.get("revised"))

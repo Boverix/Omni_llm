@@ -8,6 +8,7 @@ from mie.config import load_env_file
 from mie.providers.registry import build_providers
 from mie.security import from_env, startup_problems
 from mie.server import Server
+from mie.cache import from_env as cache_from_env
 from mie.recording import db_path, open_telemetry
 
 
@@ -38,11 +39,13 @@ def main() -> int:
         print(f"ERROR: cannot open the usage database {db!r}: {e}. Set MIE_DB to a writable path, or MIE_DB=off.", file=sys.stderr)
         return 2
     telemetry.attach(providers)
+    cache = cache_from_env(dict(os.environ))
+    print(f"Cache: {'on, ' + str(int(cache.ttl)) + ' s' + (', all temperatures' if cache.cache_all else ', temperature 0 only') if cache.enabled else 'off'}")
     print(f"Storage: {'memory only' if db == 'off' else db}; prompts/answers {'STORED' if content else 'not stored (metadata only)'}"
           f"{'; retention ' + days + ' days' if days.isdigit() else ''}")
     print(f"MIE listening on http://{host}:{port}  providers: {', '.join(providers) or 'none (see .env.example)'}")
     try:
-        server = Server((host, port), providers, token, telemetry, from_env(dict(os.environ)))
+        server = Server((host, port), providers, token, telemetry, from_env(dict(os.environ)), cache)
     except OSError as e:
         print(f"ERROR: cannot listen on {host}:{port}: {e.strerror or e}. Is another copy running? Change PORT.", file=sys.stderr)
         return 2

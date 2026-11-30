@@ -1,0 +1,42 @@
+# systemd unit for MIE. Install: see docs/DEPLOYMENT.md.
+# NOT tested under systemd in the environment this project was written in: check it with
+#   systemd-analyze verify /etc/systemd/system/mie.service
+#   systemd-analyze security mie
+[Unit]
+Description=MIE multi-LLM engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mie
+Group=mie
+WorkingDirectory=/opt/mie
+# MIE reads its own settings file (same parser as a development .env, so inline "# comments" work).
+# Do NOT use systemd's EnvironmentFile for it: systemd does not strip inline comments.
+Environment=MIE_ENV_FILE=/etc/mie/mie.env
+Environment=MIE_DB=/var/lib/mie/mie.db
+ExecStart=/usr/bin/python3 -m mie
+Restart=on-failure
+RestartSec=3
+
+# Sandboxing: the process only needs to talk to the network and write its own database directory.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/mie
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

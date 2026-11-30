@@ -17,9 +17,11 @@ PURGE_EVERY_S = 6 * 3600
 RESYNC_S = 30.0   # how often usage totals are re-read from the database (other processes also record into it)
 
 
-def summarize(resp: ChatResponse) -> dict:
+def summarize(resp: ChatResponse, cache_state: str | None = None) -> dict:
     """Content-free outcome summary of a response (safe to persist without content storage)."""
     meta: dict = {}
+    if cache_state:
+        meta["cache"] = cache_state
     if resp.routing:
         prof = resp.routing.get("profile", {})
         meta["task_kinds"], meta["complexity"] = prof.get("kinds"), prof.get("complexity")
@@ -71,11 +73,12 @@ class Telemetry:
         self.tracker.record(ev.provider, (ev.usage or {}).get("total_tokens"), ev.ts)
         self.store.add_call(ev)
 
-    def record_run(self, req: ChatRequest, resp: ChatResponse, request_id: str, latency_ms: int) -> None:
+    def record_run(self, req: ChatRequest, resp: ChatResponse, request_id: str, latency_ms: int,
+                   cache_state: str | None = None) -> None:
         question = "\n".join(f"[{m.role}] {m.content}" for m in req.to_messages())
         self.store.add_run(request_id=request_id, mode=resp.mode, requested_mode=resp.requested_mode or req.mode,
                            ok=resp.answer is not None or bool(resp.results and any(r.ok for r in resp.results)),
-                           calls=resp.calls, latency_ms=latency_ms, privacy=req.privacy, meta=summarize(resp),
+                           calls=resp.calls, latency_ms=latency_ms, privacy=req.privacy, meta=summarize(resp, cache_state),
                            prompt=question, answer=resp.answer, report=resp.to_dict())
         self.maybe_purge()
 

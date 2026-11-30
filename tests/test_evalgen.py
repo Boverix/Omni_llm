@@ -153,6 +153,32 @@ class NonArithmeticGeneratorTests(unittest.TestCase):
         self.assertTrue({"hard-trace", "hard-race", "hard-words"} <= cats)
 
 
+class SnippetSafetyTests(unittest.TestCase):
+    """evalgen runs code-tracing snippets with exec(). That is only acceptable because the snippets come from our own fixed templates,
+    never from a model; this pins the property so a future change cannot quietly widen it (a pattern scanner flags the exec)."""
+
+    FORBIDDEN = re.compile(r"\b(import|open|exec|eval|compile|globals|locals|getattr|setattr|input|os|sys|subprocess)\b|__")
+
+    def test_every_generated_program_uses_only_plain_constructs(self):
+        qs = [q for q in generate(16 * 60, 99) if q["category"] == "hard-trace"]
+        self.assertGreaterEqual(len(qs), 50)
+        for q in qs:
+            code = re.search(r"```python\n(.*)\n```", q["question"], re.S).group(1)
+            self.assertIsNone(self.FORBIDDEN.search(code), code)
+            self.assertLess(len(code), 400, code)
+
+    def test_the_sandbox_has_no_way_to_reach_the_system(self):
+        from mie.evalgen import _run_snippet
+        for hostile in ("import os", "open('/etc/passwd')", "print(__import__('os'))", "exec('1')", "print(globals())"):
+            with self.assertRaises(Exception, msg=hostile):
+                _run_snippet(hostile)
+        self.assertEqual(_run_snippet("print(sum(range(4)))"), "6")
+
+    def test_the_seed_changes_numbers_not_program_structure_so_it_cannot_inject_code(self):
+        a = {re.sub(r"\d+", "N", re.search(r"```python\n(.*)\n```", q["question"], re.S).group(1)) for q in generate(16 * 40, 1) if q["category"] == "hard-trace"}
+        self.assertLessEqual(len(a), 40)
+
+
 class PairedReportTests(unittest.IsolatedAsyncioTestCase):
     def report(self, rows_by_config):
         out = {}

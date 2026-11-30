@@ -13,18 +13,42 @@ async function loadProviders(){
     $("providers").append(l)});
 }
 $("token").onchange=loadProviders;
+function showResult(d){
+  $("status").textContent="Attempted: "+d.attempted.join(", ")+(Object.keys(d.skipped).length?" | skipped: "+Object.entries(d.skipped).map(([k,v])=>k+" ("+v+")").join(", "):"")+(d.cache?" | cache: "+d.cache:"");
+  renderFinal(d);
+  d.results.forEach(x=>{const c=document.createElement("div");c.className="card"+(x.ok?"":" err");
+    c.innerHTML=`<b>${esc(x.provider)}</b> <span class=meta>${esc(x.model)} · ${esc(x.latency_ms)}ms${x.usage.total_tokens?" · "+esc(x.usage.total_tokens)+" tok":""}</span><pre>${esc(x.ok?x.text:"["+x.error_kind+"] "+x.error)}</pre>`;
+    $("out").append(c)});
+}
+function showError(d){$("status").textContent="Error: "+(typeof d.detail==="string"?d.detail:JSON.stringify(d.detail))+(d.findings?" ["+d.findings.map(f=>f.kind+" in "+f.where).join(", ")+"]":"")}
+// Server-sent events: read the response body as it arrives and handle each "event:/data:" block.
+async function streamChat(body){
+  const r=await fetch("/api/chat/stream",{method:"POST",headers:hdr(),body:JSON.stringify(body)});
+  if(!r.ok){showError(await r.json());return}
+  const reader=r.body.getReader(),dec=new TextDecoder();let buf="",answered=0,failed=0;
+  for(;;){
+    const {value,done}=await reader.read();if(done)break;
+    buf+=dec.decode(value,{stream:true});
+    let i;while((i=buf.indexOf("\n\n"))>=0){
+      const block=buf.slice(0,i);buf=buf.slice(i+2);
+      const ev=(/^event: (.*)$/m.exec(block)||[])[1],data=JSON.parse((/^data: (.*)$/m.exec(block)||[])[1]||"{}");
+      if(ev==="call"){data.ok?answered++:failed++;$("status").textContent=`Working... ${answered} answered${failed?", "+failed+" failed":""} (last: ${data.provider}, ${data.latency_ms} ms${data.ok?"":", "+data.error_kind})`}
+      else if(ev==="done")showResult(data);
+    }
+  }
+}
 $("send").onclick=async()=>{
   const prompt=$("prompt").value.trim();if(!prompt)return;
   $("send").disabled=true;$("status").textContent="Working...";$("out").innerHTML="";$("final").innerHTML="";
+  const body={prompt,mode:$("mode").value,privacy:$("privacy").value,allow_sensitive:$("allowsens").checked,temperature:$("det").checked?0:undefined,providers:selected.size===allCount?undefined:[...selected]};
   try{
-    const r=await fetch("/api/chat",{method:"POST",headers:hdr(),body:JSON.stringify({prompt,mode:$("mode").value,privacy:$("privacy").value,allow_sensitive:$("allowsens").checked,providers:selected.size===allCount?undefined:[...selected]})});
-    const d=await r.json();
-    if(!r.ok){$("status").textContent="Error: "+(typeof d.detail==="string"?d.detail:JSON.stringify(d.detail))+(d.findings?" ["+d.findings.map(f=>f.kind+" in "+f.where).join(", ")+"]":"");return}
-    $("status").textContent="Attempted: "+d.attempted.join(", ")+(Object.keys(d.skipped).length?" | skipped: "+Object.entries(d.skipped).map(([k,v])=>k+" ("+v+")").join(", "):"");
-    renderFinal(d);
-    d.results.forEach(x=>{const c=document.createElement("div");c.className="card"+(x.ok?"":" err");
-      c.innerHTML=`<b>${esc(x.provider)}</b> <span class=meta>${esc(x.model)} · ${esc(x.latency_ms)}ms${x.usage.total_tokens?" · "+esc(x.usage.total_tokens)+" tok":""}</span><pre>${esc(x.ok?x.text:"["+x.error_kind+"] "+x.error)}</pre>`;
-      $("out").append(c)});
+    if($("live").checked){await streamChat(body)}
+    else{
+      const r=await fetch("/api/chat",{method:"POST",headers:hdr(),body:JSON.stringify(body)});
+      const d=await r.json();
+      if(!r.ok){showError(d);return}
+      showResult(d);
+    }
   }catch(e){$("status").textContent="Error: "+e}finally{$("send").disabled=false;loadProviders()}
 };
 const li=a=>a&&a.length?"<ul>"+a.map(x=>"<li>"+esc(x)+"</li>").join("")+"</ul>":"<span class=meta> none</span>";
@@ -65,7 +89,7 @@ async function loadDash(){
   let h=`<div class=meta>${m.totals.runs} runs, ${m.totals.calls} provider calls · prompts/answers ${m.content_stored?"<b>stored</b>":"not stored (metadata only)"}</div>`;
   h+="<table><tr><th>Provider<th>Calls<th>Success<th>p50 ms<th>p95 ms<th>Tokens<th>Today (calls)<th>Today (tokens)<th>Errors<th>Status</tr>"+m.providers.map(p=>{const c=caps[p.provider]||{};return row([p.provider,p.calls,(p.success_rate*100).toFixed(0)+"%",p.p50_ms,p.p95_ms,p.tokens,cap(p.usage_today.calls_today,c.rpd_limit),cap(p.usage_today.tokens_today,c.tpd_limit),Object.entries(p.errors).map(([k,v])=>k+":"+v).join(" "),c.available===false?"unavailable: "+(c.unavailable_reason||""):"ok"])}).join("")+"</table>";
   h+="<table><tr><th>Mode<th>Requested<th>Runs<th>Answered<th>Avg calls<th>Avg ms</tr>"+m.modes.map(x=>row([x.mode,x.requested_mode,x.runs,x.answered,x.avg_calls,x.avg_latency_ms])).join("")+"</table>";
-  const f=m.features;h+=`<div class=meta>Workflows: ${f.workflow_runs} runs, ${f.revised} revised, ${f.tool_mismatches} arithmetic mismatches caught · debates: ${f.debate_runs} (${f.converged} converged) · judged: ${f.judged}, heuristic fallbacks: ${f.heuristic_fallbacks}, judge was also a participant: ${f.judge_participant}</div>`;
+  const f=m.features,cs=m.cache||{};h+=`<div class=meta>Cache: ${cs.enabled?cs.entries+" entries, "+f.cache_hits+" hits, "+f.deduplicated+" shared in-flight":"off (MIE_CACHE_TTL)"} · Workflows: ${f.workflow_runs} runs, ${f.revised} revised, ${f.tool_mismatches} arithmetic mismatches caught · debates: ${f.debate_runs} (${f.converged} converged) · judged: ${f.judged}, heuristic fallbacks: ${f.heuristic_fallbacks}, judge was also a participant: ${f.judge_participant}</div>`;
   $("dashbody").innerHTML=h;
 }
 $("refresh").onclick=loadDash;$("hours").onchange=loadDash;$("dash").addEventListener("toggle",e=>{if(e.target.open)loadDash()});

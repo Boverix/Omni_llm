@@ -1,0 +1,15 @@
+# Caddy in front of MIE (automatic TLS). Matching MIE settings: see deploy/nginx.conf.example.
+mie.example.com {
+	request_body {
+		max_size 1MB
+	}
+	reverse_proxy 127.0.0.1:8000 {
+		# REPLACE the forwarded address with the one Caddy saw (a client-written value must not survive).
+		header_up X-Forwarded-For {remote_host}
+		# Live progress (server-sent events): send data as soon as it is written.
+		flush_interval -1
+		transport http {
+			read_timeout 300s
+		}
+	}
+}

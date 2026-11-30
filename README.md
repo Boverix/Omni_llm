@@ -1,7 +1,7 @@
 # Multi-LLM Intelligence Engine (MIE)
 
 Personal, self-hosted tool that sends prompts to several free-tier LLM providers and compares their answers.
-**Status: Phase 4 in progress (persistence, quotas, metrics, security hardening done; caching, streaming, deployment docs pending).** Single-user. **Python standard library only: no pip install, no Docker, no Node.js.**
+**Status: Phases 1-4 complete.** Whether the multi-model modes beat a single provider is measured, not assumed: see "Evaluate before trusting it". Single-user. **Python standard library only: no pip install, no Docker, no Node.js.**
 
 > **Disclaimer:** Public code, provided as-is. If you run it, you alone are responsible for your API keys,
 > each provider's terms of service and quotas, and any data you send. Many free tiers may use prompts for
@@ -103,6 +103,19 @@ the request fails over to the next one; `timeout`, `network`, `server` and `over
 breaker and are retried once with exponential backoff plus jitter. `Retry-After` is read as seconds or an HTTP date and
 can only lengthen a wait; if it asks for more than 10 s the request fails over instead of blocking.
 
+## Documentation
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): install, systemd, TLS reverse proxy (nginx/Caddy examples in `deploy/`), backups, upgrades, troubleshooting, checklist.
+- [docs/CONFIGURATION.md](docs/CONFIGURATION.md): every setting. A test fails if the code reads a setting that is not documented there.
+
+## Answer cache and live progress
+- **Cache** (`MIE_CACHE_TTL=300` turns it on): an identical request with `temperature: 0` is answered from memory at no quota
+  cost, and identical requests arriving together share one run. Failures are never cached, the cache lives in memory only and
+  "delete everything" clears it. Responses carry `"cache": "hit" | "dedup" | "miss"`. In the web page tick *reproducible* to send
+  temperature 0.
+- **Live progress** (`POST /api/chat/stream`, the *live progress* tick in the page): server-sent events `start`, one `call` per
+  provider attempt (provider, outcome, milliseconds, never answer text), then `done` with the same body as `/api/chat`. This is
+  progress, not token-by-token streaming: providers are still called without streaming.
+
 ## Persistence, quotas and metrics (Phase 4)
 Everything uses `sqlite3` from the standard library (`MIE_DB`, default `mie.db`, created with mode `0600`).
 - **Privacy by default:** only metadata is stored (timings, provider names, error kinds, token counts, workflow
@@ -128,18 +141,23 @@ latency and provider calls, so you can see whether consensus actually beats your
 nothing can be compared (a real run did exactly that). `--hard N` adds generated questions with machine-computed answers
 that single models do get wrong (5-digit multiplication, modular arithmetic, weekdays, day counts, letter counting, string
 reversal, gcd, prime factors, base conversion ...); `--hard-only` skips the easy set; `--seed` makes a run reproducible;
-`--sample N` and `--categories` pick from the file set. The report counts, question by question, how many a mode **fixed**
+`--sample N` and `--categories` pick from the file set; `--repeat N` runs everything N times. The generated set has 16 task types, three of
+them not arithmetic (code tracing, constraint puzzles, word tasks), so `verify`'s calculator gives it no advantage there. The report counts, question by question, how many a mode **fixed**
 and **broke** compared with the best single provider, which is the number to trust at small sample sizes. Use at least
 about 30 questions before believing a difference.
 
 It uses real quota (it prints an estimate and asks first). Before the run it sends one tiny request to each provider and
 skips the ones that would waste it (bad key, no credits, wrong model id, or slower than 25 s); `--providers` picks a subset,
-`--no-preflight` skips the check, and `--max-tokens` raises the reply budget for reasoning models. Small models and a small question set give noisy
+`--no-preflight` skips the check, and `--max-tokens` raises the reply budget for reasoning models. The report shows 95% confidence intervals, a sign-test p-value
+for each mode against the best single provider, tokens per question, and what happened *inside* each mode: how often the judge
+really judged versus fell back to "most similar answer", how many drafts went unreviewed, how many calls ran out of tokens. If
+the judge keeps falling back, the "consensus" number is measuring something else, and the report says so. Small models and a small question set give noisy
 results: treat differences of a few points as noise.
 
 ## API
 - `GET /api/health`, `GET /api/providers` (status and usage; never includes keys), `GET /api/providers/{name}/models`
 - `GET /api/metrics`, `GET /api/runs`, `GET /api/runs/{id}`, `POST /api/purge` `{"all": true}` or `{"older_than_days": N}`
+- `POST /api/chat/stream`: same body, answered as server-sent events (see above)
 - `POST /api/chat` with `{prompt | messages, system?, mode: "single"|"multi"|"consensus"|"auto"|"verify"|"agents"|"debate",
   providers?, privacy?: "any"|"no-training", max_providers?, rounds? (1-3), max_calls? (2-20), temperature?, max_tokens?}`.
   Response: `answer`, `results[]`, `routing`, `consensus` and `workflow` (stages, budget, warnings; when applicable), `calls`, `skipped`.
@@ -159,6 +177,9 @@ people or web pages reaching the port, secrets typed into prompts, and hostile t
   requests carrying a foreign `Origin` are refused (a malicious web page cannot POST to your localhost server). No CORS
   headers are sent. The UI is served with a strict CSP (`default-src 'none'`, scripts and styles only from the
   server itself, no inline code), `X-Frame-Options: DENY` and `nosniff`.
+- **Connections and proxies:** at most `MIE_MAX_CONNECTIONS` open connections (each holds a thread), a 10 s limit to send a request
+  line and headers, and `X-Forwarded-For` is only believed with `MIE_TRUST_PROXY=1`, counted from the right
+  (`MIE_TRUSTED_PROXIES`) so a client-written first entry cannot dodge the rate limit or lockout.
 - **Rate limits:** per client address, `MIE_RATE_LIMIT` (all API) and `MIE_CHAT_RATE_LIMIT` (chat), with a small burst so
   a leaked token cannot drain your quotas quickly; `MIE_MAX_CONCURRENT` caps simultaneous chats (503 when full).
 - **Sensitive-data filter:** before anything is sent to a provider, every prompt, system prompt and history message is
