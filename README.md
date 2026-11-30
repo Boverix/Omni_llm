@@ -78,7 +78,7 @@ Endpoints, model ids and response formats change, and none of them is verified b
     python -m mie.smoke [--providers groq,gemini] [--no-models]
 
 It makes at most 2 small requests per provider (a model-list call and one tiny completion), confirms the configured
-model exists, checks that token usage is reported (quota tracking needs it) and, on failure, prints the error kind
+model exists (and tells you the exact listed id when a vendor prefix such as `openai/` is missing), checks that token usage is reported (quota tracking needs it) and, on failure, prints the error kind
 with a concrete fix (wrong key, wrong base URL or model id, rate limit, unreachable server ...). Exit code 0 means every
 provider answered. `MIE_LIVE_SMOKE=1 python -m unittest tests.test_resilience.LiveSmokeTests` runs the same check as
 an opt-in test; the normal suite never touches the network.

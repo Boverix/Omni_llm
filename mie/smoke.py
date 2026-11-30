@@ -41,16 +41,37 @@ PROMPT = "Reply with the single word: OK"
 SLOW_MS = 20_000
 
 
-def _listed(name: str, model: str) -> bool:
-    def norm(x: str) -> str:   # Gemini lists 'models/<id>'; llama.cpp a path or '<file>.gguf'; compare the bare id
-        x = x.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].strip().lower()
-        return x[:-5] if x.endswith(".gguf") else x
-    return norm(name) == norm(model)
+def _canon(x: str) -> str:
+    """Forms that are the same model to the provider: Gemini lists 'models/<id>' but accepts '<id>'; llama.cpp lists a
+    file path or '<file>.gguf' and ignores the name; ids are case-insensitive for our purposes."""
+    x = x.strip()
+    if x.startswith("models/"):
+        x = x[len("models/"):]
+    if x.startswith("/") or "\\" in x or (len(x) > 2 and x[1] == ":"):      # a filesystem path
+        x = x.replace("\\", "/").rsplit("/", 1)[-1]
+    return (x[:-5] if x.lower().endswith(".gguf") else x).lower()
+
+
+def match_model(names: list[str], model: str) -> tuple[str, str | None]:
+    """How the configured model relates to the provider's list: 'exact', 'equivalent' (works as is),
+    'needs_full_id' (the list has it under a vendor prefix, e.g. 'openai/gpt-oss-120b': a bare name is REJECTED by APIs
+    that treat the prefix as part of the id) or 'missing'. Second value: the listed id to use."""
+    for n in names:
+        if n == model:
+            return "exact", n
+    for n in names:
+        if _canon(n) == _canon(model):
+            return "equivalent", n
+    tail = lambda x: _canon(x).rsplit("/", 1)[-1]
+    for n in names:
+        if tail(n) == tail(model):
+            return "needs_full_id", n
+    return "missing", None
 
 
 async def check_provider(p: Provider, timeout: float = 30.0, check_models: bool = True) -> dict:
     out: dict = {"provider": p.name, "model": p.model, "models_listed": None, "chat_ok": False, "latency_ms": None,
-                 "error_kind": None, "error": None, "hint": None, "usage_reported": False, "finish_reason": None,
+                 "error_kind": None, "error": None, "hint": None, "suggested_model": None, "usage_reported": False, "finish_reason": None,
                  "warnings": []}
     if p.model.startswith(("http://", "https://")):
         out["warnings"].append(f"the model name looks like a URL: did you put the address in {p.name.upper()}_MODEL? "
@@ -61,8 +82,13 @@ async def check_provider(p: Provider, timeout: float = 30.0, check_models: bool 
     if check_models:
         try:
             names = await p.list_models(timeout)
-            out["models_listed"] = any(_listed(n, p.model) for n in names)
-            if not out["models_listed"]:
+            status, listed_id = match_model(names, p.model)
+            out["models_listed"] = status in ("exact", "equivalent")
+            if status == "needs_full_id":
+                out["suggested_model"] = listed_id
+                out["warnings"].append(f"the provider lists this model as '{listed_id}': set {p.name.upper()}_MODEL to "
+                                       "exactly that (APIs with vendor prefixes reject the bare name)")
+            elif status == "missing":
                 shown = ", ".join(names[:5]) + (f" (+{len(names) - 5} more)" if len(names) > 5 else "")
                 out["warnings"].append(f"configured model is not in the provider's model list; it offers: {shown or 'nothing'}"
                                        + ("  (a local server with a single model usually ignores the name)" if len(names) == 1 else ""))
@@ -96,6 +122,9 @@ async def check_provider(p: Provider, timeout: float = 30.0, check_models: bool 
             hint = ("this URL answers with a web page, not an API: another server (a web server, a proxy, a router page) "
                     "is listening there, or the base URL is wrong. Set <NAME>_BASE_URL to the exact http://HOST:PORT/v1 "
                     "of your model server")
+        if out.get("suggested_model") and res.error_kind == "bad_request":
+            hint = (f"the model id is wrong: the provider lists it as '{out['suggested_model']}'. "
+                    f"Set <NAME>_MODEL to exactly that")
         out.update(error_kind=res.error_kind, error=(res.error or "")[:200],
                    hint=hint.replace("<NAME>", p.name.upper()).replace("<name>", p.name))
     return out

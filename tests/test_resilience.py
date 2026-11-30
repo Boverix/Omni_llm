@@ -320,15 +320,40 @@ class SmokeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(r["chat_ok"])
         self.assertTrue(any("slow: 53 s" in w and "JUDGE_PROVIDER" in w and "LLAMACPP_TIMEOUT" in w for w in r["warnings"]))
 
-    def test_model_matching_is_tolerant_of_paths_extensions_and_case(self):
-        for listed, configured in [("qwen3-4b-abliterated-q4_k_m.gguf", "qwen3-4b-abliterated-q4_k_m"),
-                                   ("/Volumes/Samsung T5/LocalAI/models/q/qwen3-4b-abliterated-q4_k_m.gguf", "qwen3-4b-abliterated-q4_k_m"),
-                                   ("models/gemini-3.5-flash-lite", "gemini-3.5-flash-lite"),
-                                   ("QWEN3-4B", "qwen3-4b"), ("C:\\models\\q.gguf", "q"),
+    def test_model_matching_forgives_only_what_providers_really_ignore(self):
+        ok = [("qwen3-4b-abliterated-q4_k_m.gguf", "qwen3-4b-abliterated-q4_k_m"),
+              ("/Volumes/Samsung T5/LocalAI/models/q/qwen3-4b-abliterated-q4_k_m.gguf", "qwen3-4b-abliterated-q4_k_m"),
+              ("C:\\models\\q.gguf", "q"), ("models/gemini-3.5-flash-lite", "gemini-3.5-flash-lite"), ("QWEN3-4B", "qwen3-4b"),
+              ("openai/gpt-oss-120b", "openai/gpt-oss-120b")]
+        for listed, configured in ok:
+            self.assertIn(smoke.match_model([listed], configured)[0], ("exact", "equivalent"), (listed, configured))
+
+    def test_vendor_prefix_mismatch_is_not_forgiven(self):
+        # Groq/OpenRouter treat 'openai/' as part of the id; the bare name is rejected with a 404.
+        for listed, configured in [("openai/gpt-oss-120b", "gpt-oss-120b"), ("meta-llama/llama-3.3-70b:free", "llama-3.3-70b:free"),
                                    ("vendor/model:free", "other/model:free")]:
-            self.assertTrue(smoke._listed(listed, configured), (listed, configured))
+            self.assertEqual(smoke.match_model([listed], configured), ("needs_full_id", listed), (listed, configured))
+
+    def test_missing_models(self):
         for listed, configured in [("qwen3-4b", "qwen3-8b"), ("model-a", "model-a-instruct"), ("", "x")]:
-            self.assertFalse(smoke._listed(listed, configured), (listed, configured))
+            self.assertEqual(smoke.match_model([listed], configured), ("missing", None), (listed, configured))
+        self.assertEqual(smoke.match_model([], "x"), ("missing", None))
+
+    async def test_groq_prefix_scenario_end_to_end(self):
+        class Groq(OpenAICompatProvider):
+            async def list_models(s, timeout=15.0):
+                return ["openai/gpt-oss-120b", "llama-3.3-70b-versatile"]
+        self.up.json(404, {"error": {"message": "The model `gpt-oss-120b` does not exist or you do not have access to it."}})
+        r = await smoke.check_provider(Groq("groq", self.up.url, "k", "gpt-oss-120b"))
+        self.assertFalse(r["chat_ok"])
+        self.assertFalse(r["models_listed"])                       # no longer reported as listed
+        self.assertEqual(r["suggested_model"], "openai/gpt-oss-120b")
+        self.assertIn("'openai/gpt-oss-120b'", r["hint"])
+        self.assertTrue(any("GROQ_MODEL" in w and "openai/gpt-oss-120b" in w for w in r["warnings"]))
+        self.ok_reply()
+        r = await smoke.check_provider(Groq("groq", self.up.url, "k", "openai/gpt-oss-120b"))
+        self.assertTrue(r["chat_ok"] and r["models_listed"])
+        self.assertIsNone(r["suggested_model"])
 
     async def test_unlisted_model_warning_shows_what_is_available(self):
         class Models(OpenAICompatProvider):
