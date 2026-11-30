@@ -5,6 +5,8 @@ import asyncio
 import hmac
 import json
 import logging
+import sys
+import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -38,16 +40,46 @@ class Server(ThreadingHTTPServer):
         self.providers, self.token, self.telemetry = providers, token, telemetry
         self.security = security or Security()
         self.security.bind(self.server_port)
+        self._conn_slots = threading.BoundedSemaphore(self.security.max_connections)
+
+    # One thread per connection: cap them, so idle or slow clients cannot pin an unbounded number of threads.
+    def process_request(self, request, client_address) -> None:
+        if not self._conn_slots.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nConnection: close\r\n"
+                                b"Content-Length: 0\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._conn_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_slots.release()
+
+    def handle_error(self, request, client_address) -> None:
+        """Replace the stdlib behaviour of printing a full traceback to stderr for every bad connection."""
+        exc = sys.exc_info()[1]
+        log.warning("connection error: %s", type(exc).__name__)
 
 
 class Handler(BaseHTTPRequestHandler):
     server: Server
     server_version = "mie"
     sys_version = ""
-    timeout = 30  # idle socket timeout: stops slow-loris style connections from holding threads
+    timeout = 10        # waiting for the request line and headers: short, so idle connections free their thread quickly
+    BODY_TIMEOUT = 30   # reading an (up to 1 MB) body may legitimately take longer
 
     def log_message(self, fmt, *args):  # request line only; never bodies or query strings
-        log.info("%s %s", self.command, self.path.split("?")[0])
+        # `command`/`path` do not exist yet when a connection times out before sending a request line
+        log.info("%s %s", getattr(self, "command", "-"), getattr(self, "path", "-").split("?")[0])
 
     # -- helpers --------------------------------------------------------
     def _send(self, status: int, body: bytes, ctype: str = "application/json", headers: dict | None = None) -> None:
@@ -197,6 +229,7 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 remaining -= len(chunk)
             return self._error(413, "body too large or empty")
+        self.connection.settimeout(self.BODY_TIMEOUT)
         raw = self.rfile.read(length)
         if path == "/api/purge":
             return self._purge(raw)

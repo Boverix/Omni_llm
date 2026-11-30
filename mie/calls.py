@@ -150,8 +150,8 @@ async def judge_results(
             continue
         try:
             parsed = cons.parse_judge(res.text, set(labeled))
-        except cons.JudgeParseError as e:
-            report["warnings"].append(f"judge {j.name} returned unusable output ({e})")
+        except (cons.JudgeParseError, RecursionError) as e:   # the reply is hostile input; nothing may escape
+            report["warnings"].append(f"judge {j.name} returned unusable output ({type(e).__name__})")
             continue
         report.update(parsed, method="judge", judge=j.name, judge_is_participant=j.name in participants)
         if report["judge_is_participant"]:

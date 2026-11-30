@@ -18,6 +18,10 @@ from mie.retry import retry_after_seconds
 from mie.schemas import Message, ProviderResult
 
 
+MAX_BODY_BYTES = 2_000_000    # a provider reply larger than this is refused, not buffered
+MAX_REPLY_CHARS = 200_000     # answer text kept per reply
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -31,7 +35,10 @@ def _urllib_transport(req: urllib.request.Request, timeout: float) -> tuple[int,
     """Perform the request; map transport problems to ProviderError. Returns (status, headers, body)."""
     try:
         with _OPENER.open(req, timeout=timeout) as r:
-            return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read(10_000_000)
+            body = r.read(MAX_BODY_BYTES + 1)
+            if len(body) > MAX_BODY_BYTES:
+                raise ProviderError("server", "provider reply too large")
+            return r.status, {k.lower(): v for k, v in r.headers.items()}, body
     except urllib.error.HTTPError as e:
         try:
             body = e.read(100_000)
@@ -157,6 +164,7 @@ class OpenAICompatProvider(Provider):
             reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
         except (ValueError, KeyError, IndexError, TypeError, AttributeError) as e:
             raise ProviderError("server", "malformed response body") from e
+        text = text[:MAX_REPLY_CHARS]
         if not text.strip():
             finish = choice.get("finish_reason")
             if finish == "length" or (isinstance(reasoning, str) and reasoning.strip()):

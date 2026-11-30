@@ -115,9 +115,19 @@ def _list(v, n=20) -> list:
     return v[:n] if isinstance(v, list) else []
 
 
+AGENT_KEYS = {
+    "verification": frozenset({"verdict", "issues", "checks", "notes"}),
+    "critic": frozenset({"severity", "weaknesses", "missing"}),
+    "security_review": frozenset({"findings"}),
+    "synthesis": frozenset({"final_answer", "changes", "open_issues"}),
+}
+
+
 def parse_agent_json(name: str, text: str) -> dict:
     """Validate an agent's JSON reply. Raises ValueError when unusable."""
-    obj = _extract_json(text)
+    if name not in AGENT_KEYS:
+        raise ValueError(f"no JSON schema for agent {name}")
+    obj = _extract_json(text, AGENT_KEYS[name])
     if name == "verification":
         issues = [{"claim": str(i.get("claim", ""))[:300], "problem": str(i.get("problem", ""))[:500],
                    "severity": _sev(i.get("severity"), ("low", "medium", "high"), "medium")}

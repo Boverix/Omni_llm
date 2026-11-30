@@ -88,17 +88,40 @@ class JudgeParseError(ValueError):
     pass
 
 
-def _extract_json(text: str) -> dict:
-    text = re.sub(r"```(?:json)?", "", text)
-    dec = json.JSONDecoder()
-    for m in re.finditer(r"\{", text):
+MAX_PARSE_CHARS = 100_000     # a real verdict is a few thousand characters; never scan more than this
+MAX_START_POINTS = 500        # bound on '{' positions tried, so hostile text cannot make parsing slow
+JUDGE_KEYS = frozenset({"final_answer", "agreements", "contradictions", "unsupported_claims", "scores", "uncertainties"})
+
+
+def _extract_json(text: str, expected: frozenset = frozenset()) -> dict:
+    """Find the model's JSON object inside free text.
+
+    Linear time (no slicing; bounded starts and length) and never raises anything but JudgeParseError, because the text
+    comes from a provider and must be treated as hostile (deep nesting would otherwise raise RecursionError).
+    Among the objects found, the one sharing the most keys with `expected` wins, and ties go to the LAST one: a judge that
+    quotes a candidate answer before giving its own verdict must not let the quote become the answer.
+    """
+    text = re.sub(r"```(?:json)?", "", text[:MAX_PARSE_CHARS])
+    decoder = json.JSONDecoder()
+    best, best_score, pos = None, 0, 0
+    for _ in range(MAX_START_POINTS):
+        i = text.find("{", pos)
+        if i == -1:
+            break
         try:
-            obj, _ = dec.raw_decode(text[m.start():])
-        except ValueError:
+            obj, end = decoder.raw_decode(text, i)
+        except (ValueError, RecursionError):
+            pos = i + 1
             continue
-        if isinstance(obj, dict):
-            return obj
-    raise JudgeParseError("no JSON object in judge output")
+        pos = end
+        if not isinstance(obj, dict):
+            continue
+        score = len(expected & obj.keys()) if expected else 1
+        if score and score >= best_score:
+            best, best_score = obj, score
+    if best is None:
+        raise JudgeParseError("no JSON object with the expected fields in the reply")
+    return best
 
 
 def _strs(v, limit=20) -> list[str]:
@@ -107,7 +130,7 @@ def _strs(v, limit=20) -> list[str]:
 
 def parse_judge(text: str, labels: set[str]) -> dict:
     """Validate and normalize judge JSON. Raises JudgeParseError when unusable."""
-    obj = _extract_json(text)
+    obj = _extract_json(text, JUDGE_KEYS)
     final = obj.get("final_answer")
     if not isinstance(final, str) or not final.strip():
         raise JudgeParseError("missing final_answer")

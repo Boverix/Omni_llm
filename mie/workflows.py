@@ -78,8 +78,8 @@ class Run:
             return st, None
         try:
             return st, parse_agent_json(spec.name, res.text)
-        except ValueError as e:
-            st.note = f"unusable output ({e})"
+        except (ValueError, RecursionError) as e:   # hostile replies must never escape as a 500
+            st.note = f"unusable output ({type(e).__name__})"
             self.warnings.append(f"{spec.name} agent returned unusable output")
             return st, None
 
