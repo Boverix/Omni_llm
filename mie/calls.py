@@ -189,7 +189,7 @@ async def _judge_inner(
 
     labeled = cons.label_results(results, rng)
     report["labels"] = {k: r.provider for k, r in labeled.items()}
-    judge_req = ChatRequest(messages=cons.build_judge_messages(req.to_messages(), labeled),
+    judge_req = ChatRequest(messages=cons.build_judge_messages(req.to_messages(), labeled, req.judge_style),
                             temperature=0.0, max_tokens=2048)
     participants = {r.provider for r in ok}
     for j in cons.judge_order(pool, participants, preferred)[:2]:  # at most two judge attempts

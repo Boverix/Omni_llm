@@ -65,6 +65,11 @@ class ServerTests(unittest.TestCase):
     def test_models_endpoint(self):
         self.assertEqual(json.loads(self.req("/api/providers/a/models")[1])["models"], ["a-model"])
 
+    def test_tier_instances_are_addressable_encoded_or_not(self):
+        self.start({"groq:strong": FakeProvider("groq:strong")})
+        for path in ("/api/providers/groq:strong/models", "/api/providers/groq%3Astrong/models"):
+            self.assertEqual(json.loads(self.req(path)[1])["models"], ["groq:strong-model"], path)
+
     def test_no_providers_503(self):
         self.start({})
         self.assertEqual(self.req("/api/chat", {"prompt": "x"})[0], 503)

@@ -23,9 +23,16 @@ MIGRATIONS = [
     CREATE INDEX calls_ts ON calls(ts);
     CREATE INDEX calls_provider_ts ON calls(provider, ts);
     """,
+    # v2: what the consensus judge thought of each provider's answer (a number 0-1 per task kind; never any text)
+    """
+    CREATE TABLE judgments(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, provider TEXT NOT NULL, kind TEXT NOT NULL, score REAL NOT NULL);
+    CREATE INDEX judgments_ts ON judgments(ts);
+    """,
 ]
 
 
+PURGE_JUDGMENTS = ("DELETE FROM judgments", "DELETE FROM judgments WHERE ts < ?")   # deleted with the rest, not reported
 PURGE_SQL = {  # constant statements: no string building anywhere near user input
     "runs": ("DELETE FROM runs", "DELETE FROM runs WHERE ts < ?"),
     "calls": ("DELETE FROM calls", "DELETE FROM calls WHERE ts < ?"),
@@ -88,6 +95,13 @@ class Store:
                  json.dumps(report) if keep and report is not None else None))
             return cur.lastrowid
 
+    def add_judgments(self, rows: list[tuple[str, str, float]], ts: float | None = None) -> None:
+        """rows: (provider, task kind, score 0-1). Numbers and names only."""
+        now = ts or time.time()
+        with self._lock:
+            self._db.executemany("INSERT INTO judgments(ts, provider, kind, score) VALUES (?,?,?,?)",
+                                 [(now, p, k, float(sc)) for p, k, sc in rows])
+
     def purge(self, older_than_ts: float | None = None) -> dict:
         """Delete rows older than a timestamp (or everything). Returns deleted counts."""
         with self._lock:
@@ -97,6 +111,10 @@ class Store:
                     out[table] = self._db.execute(delete_all).rowcount
                 else:
                     out[table] = self._db.execute(delete_old, (older_than_ts,)).rowcount
+            if older_than_ts is None:
+                self._db.execute(PURGE_JUDGMENTS[0])
+            else:
+                self._db.execute(PURGE_JUDGMENTS[1], (older_than_ts,))
             return out
 
     # -- reads ---------------------------------------------------------------
@@ -106,6 +124,13 @@ class Store:
                 "SELECT provider, COUNT(*), COALESCE(SUM(total_tokens), 0) FROM calls WHERE ts >= ? GROUP BY provider",
                 (ts,)).fetchall()
         return {p: {"calls": c, "tokens": t} for p, c, t in rows}
+
+    def skill(self, since_ts: float) -> dict[tuple[str, str], tuple[float, int]]:
+        """(provider, task kind) -> (mean judge score 0-1, number of judged answers)."""
+        with self._lock:
+            rows = self._db.execute("SELECT provider, kind, AVG(score), COUNT(*) FROM judgments WHERE ts >= ? "
+                                    "GROUP BY provider, kind", (since_ts,)).fetchall()
+        return {(p, k): (round(m, 3), n) for p, k, m, n in rows}
 
     def metrics(self, since_ts: float) -> dict:
         with self._lock:

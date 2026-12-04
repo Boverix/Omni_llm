@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 
 from mie.providers.base import Provider, ProviderError, ProviderHealth
+from mie.ratelimit import parse_limits
 from mie.retry import retry_after_seconds
 from mie.schemas import Message, ProviderResult
 
@@ -154,6 +155,10 @@ class OpenAICompatProvider(Provider):
         status, headers, body = await asyncio.to_thread(
             self._transport, self._request("/chat/completions", payload), timeout
         )
+        try:
+            self.health.observe_limits(parse_limits(headers))   # errors carry the most useful numbers (429)
+        except Exception:    # headers are hostile input; they must never break a request
+            pass
         if status != 200:
             raise _error_from_response(status, headers, body)
         try:

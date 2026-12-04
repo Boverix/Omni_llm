@@ -9,6 +9,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable
 
+from mie.ratelimit import Limits
 from mie.schemas import Message, ProviderResult
 
 
@@ -21,6 +22,8 @@ class ProviderError(Exception):
 
 NO_PENALTY = {"bad_request", "context_exceeded", "too_large", "truncated"}
 LONG_COOLDOWN = {"auth": 3600.0, "permission": 1800.0, "billing": 6 * 3600.0}
+MAX_LIMIT_BLOCK = 6 * 3600.0   # never stay away longer than this on the strength of a header alone
+LIMIT_FRESH = 60.0             # a reported count with no reset time is trusted for this long
 
 
 def _locked(fn):
@@ -50,6 +53,7 @@ class ProviderHealth:
     total_errors: int = 0
     last_error: str | None = None
     last_latency_ms: int | None = None
+    learned: dict = field(default_factory=dict)   # latest quota the provider itself reported (see observe_limits)
     _calls: deque = field(default_factory=deque, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
@@ -59,10 +63,39 @@ class ProviderHealth:
             self._calls.popleft()
 
     @_locked
+    def observe_limits(self, limits: Limits | None) -> None:
+        """Remember what the provider's own headers said about its remaining quota (latest reply wins)."""
+        if limits is None:
+            return
+        now = self.clock()
+        for dim in ("requests", "tokens"):
+            remaining = getattr(limits, f"remaining_{dim}")
+            if remaining is None:
+                continue
+            reset = getattr(limits, f"reset_{dim}")
+            wait = min(reset, MAX_LIMIT_BLOCK) if reset is not None else LIMIT_FRESH
+            self.learned[dim] = {"remaining": remaining, "limit": getattr(limits, f"limit_{dim}"), "until": now + wait}
+
+    def _learned_fresh(self, dim: str) -> dict | None:
+        e = self.learned.get(dim)
+        return e if e and self.clock() < e["until"] else None
+
+    @_locked
+    def learned_headroom(self) -> float | None:
+        """Smallest remaining/limit fraction the provider reported (requests or tokens); None when unknown."""
+        fracs = [e["remaining"] / e["limit"] for d in ("requests", "tokens")
+                 if (e := self._learned_fresh(d)) and e["limit"]]
+        return max(0.0, min(1.0, min(fracs))) if fracs else None
+
+    @_locked
     def unavailable_reason(self) -> str | None:
         now = self.clock()
         if now < self.cooldown_until:
             return f"cooling down for {self.cooldown_until - now:.0f}s ({self.last_error})"
+        for dim in ("requests", "tokens"):
+            e = self._learned_fresh(dim)
+            if e and e["remaining"] == 0:
+                return f"provider reports no {dim} left (resets in {e['until'] - now:.0f}s)"
         if self.rpm_limit is not None:
             self._prune()
             if len(self._calls) >= self.rpm_limit:
@@ -122,6 +155,8 @@ class ProviderHealth:
             "rpd_limit": self.rpd_limit,
             "tpd_limit": self.tpd_limit,
             "usage": self.usage_probe() if self.usage_probe else None,
+            "reported": {d: {"remaining": e["remaining"], "limit": e["limit"], "resets_in_s": round(e["until"] - self.clock())}
+                         for d in ("requests", "tokens") if (e := self._learned_fresh(d))},
             "total_calls": self.total_calls,
             "total_errors": self.total_errors,
             "last_error": self.last_error,
@@ -136,6 +171,9 @@ class Provider(ABC):
     privacy: str  # "no-training" | "may-train" | "unknown" - used by routing in Phase 2
     health: ProviderHealth
     timeout: float | None = None   # per-provider call timeout override (slow local models)
+    env_name: str | None = None        # the NAME in <NAME>_API_KEY / _BASE_URL (differs from `name` for tier instances)
+    model_setting: str | None = None   # the setting that holds the model id, for messages (<NAME>_MODEL or <NAME>_MODEL_<TIER>)
+    skill_probe: Callable[[str], "tuple[float, int] | None"] | None = None   # task kind -> (mean judge score, n); set by Telemetry
     priority: int | None = None    # position in MIE_PREFER (0 = most preferred); None = not listed
     tags: frozenset = frozenset()  # e.g. code, reasoning, research, fast, strong, judge
     context_tokens: int | None = None
