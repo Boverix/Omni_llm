@@ -1,7 +1,7 @@
 # Multi-LLM Intelligence Engine (MIE)
 
 Personal, self-hosted tool that sends prompts to several free-tier LLM providers and compares their answers.
-**Status: Phases 1-4 complete.** Whether the multi-model modes beat a single provider is measured, not assumed: see "Evaluate before trusting it". Single-user. **Python standard library only: no pip install, no Docker, no Node.js.**
+Whether the multi-model modes beat a single provider is measured, not assumed: see "Evaluate before trusting it". Single-user. **Python standard library only: no pip install, no Docker, no Node.js.**
 
 > **Disclaimer:** Public code, provided as-is. If you run it, you alone are responsible for your API keys,
 > each provider's terms of service and quotas, and any data you send. Many free tiers may use prompts for
@@ -17,7 +17,7 @@ python -m unittest discover -s tests -t .   # tests; no keys or network needed
 Find valid model ids for your key: `GET /api/providers/<name>/models`. A provider is enabled only when both
 `<NAME>_API_KEY` and `<NAME>_MODEL` are set.
 
-## What works now
+## Features
 - OpenAI-compatible adapter with presets for Gemini, Groq, OpenRouter, Cloudflare Workers AI, SambaNova, Cerebras, NVIDIA NIM
   (add more in `mie/providers/registry.py`, or override any endpoint with `<NAME>_BASE_URL`).
 - **Modes** (`mode` in the request):
@@ -26,22 +26,25 @@ Find valid model ids for your key: `GET /api/providers/<name>/models`. A provide
   - `consensus` - fan-out to the best 3 providers (`max_providers`), then a **judge** compares the answers claim by
     claim: agreements, contradictions (with who said what), unsupported claims, scores, open uncertainties and a
     consolidated answer. Falls back to a clearly labelled heuristic when no judge works.
-  - `auto` - the router decides: simple prompts use one provider, complex ones escalate to `consensus`.
+  - `auto` - the router decides: simple prompts use one provider; complex ones use `consensus` while the providers involved have
+    quota headroom, otherwise the best single provider answers. The routing output says which and why.
   - `verify` - draft -> verification + critic reviewers (on other providers than the drafter) -> synthesis only if
     real problems were found (about 3-4 calls).
   - `agents` - like `verify`, but the pipeline follows the task kind: code adds a security reviewer, data and
     research tasks use the data-analysis and research agents (about 4-6 calls).
   - `debate` - 2-4 providers answer, critique each other for up to `rounds` rounds (stops early when nobody changes
     position), then the judge consolidates.
-- **Routing** (`mie/routing.py`, no extra model calls; `MIE_PREFER=groq,nvidia,gemini` puts providers you trust first, otherwise ties go alphabetical): task kind/complexity, estimated context size, privacy
-  requirement (`privacy: "no-training"`), provider health and cooldowns, local RPM headroom, observed latency, and
+- **Routing** (`mie/routing.py`, no extra model calls; `MIE_PREFER=groq,nvidia,gemini` puts providers you trust first, otherwise ties go alphabetical): task kind,
+  a transparent complexity score (the signals that fired are listed in the output), estimated context size, privacy
+  requirement (`privacy: "no-training"`), provider health and cooldowns, local and reported quota headroom, observed latency, and
   capability tags you set per provider (`<NAME>_TAGS`, `<NAME>_CONTEXT`). Every response includes the ranking and
   why providers were excluded.
 - **Quota learned from the provider**: whatever a provider reports in `x-ratelimit-*` / `ratelimit-*` headers (remaining requests and
-  tokens, reset time) feeds routing and keeps an exhausted provider out until its reset; `python -m mie.smoke` shows which providers
-  send them. `auto` mode uses consensus for complex tasks only while the providers involved have headroom (`MIE_AUTO_MIN_HEADROOM`,
-  optional `MIE_AUTO_CONSENSUS_SHARE`); complexity is a transparent score (reasons are in the routing output).
-- **Several models per account**: `GROQ_MODEL_STRONG=...` adds the provider `groq:strong` with its own counters and tag.
+  tokens, reset time) feeds routing and keeps an exhausted provider out until its reset (at most 6 hours); `python -m mie.smoke` shows
+  which providers send them. `auto` mode's consensus threshold is `MIE_AUTO_MIN_HEADROOM`, with an optional cap on how often it
+  is used (`MIE_AUTO_CONSENSUS_SHARE`).
+- **Several models per account**: `GROQ_MODEL_STRONG=...` adds the provider `groq:strong` with its own counters, cooldowns, quota
+  limits and routing tag; use that name in `MIE_PREFER`, `providers` and `JUDGE_PROVIDER`.
 - **Adaptive preference (opt-in, `MIE_ADAPTIVE=1`)**: the consensus judge's scores are stored as numbers per provider and task
   kind and nudge routing by at most 1 point once enough answers were judged; `MIE_PREFER` still wins. Check it against your own
   evaluation before relying on it: a judge can be biased.
@@ -52,7 +55,8 @@ Find valid model ids for your key: `GET /api/providers/<name>/models`. A provide
   its privacy class becomes `unknown` until you declare `<NAME>_PRIVACY=no-training`, because the project cannot know
   who controls that host.
 - Web UI at `/`: side-by-side responses, final answer, contradictions, uncertainties, routing details.
-- Persistence, daily quotas and a metrics dashboard (see below). Not implemented yet: caching, streaming.
+- Answer cache, live progress, persistence, daily quotas and a metrics dashboard (see below).
+  Not supported: token-by-token streaming (providers are called without streaming).
 
 ### How consensus avoids the obvious traps
 - Agreement is **not** correctness: the reported agreement is lexical overlap, labelled as a diagnostic only.
@@ -62,7 +66,7 @@ Find valid model ids for your key: `GET /api/providers/<name>/models`. A provide
   to a provider you excluded.
 - Calls are bounded: judge attempts <= 2, one top-up round when too few providers answered.
 
-## Agents and workflows (Phase 3)
+## Agents and workflows
 Eight specialised agents are defined in `mie/agents.py` (role, system prompt, input format, output format, criteria):
 research, reasoning, coding, data analysis, verification, critic, security review, synthesis.
 Workflows are **fixed graphs under a hard call budget** (`max_calls`, default 12, max 20; retries and judge calls
@@ -124,7 +128,7 @@ can only lengthen a wait; if it asks for more than 10 s the request fails over i
   provider attempt (provider, outcome, milliseconds, never answer text), then `done` with the same body as `/api/chat`. This is
   progress, not token-by-token streaming: providers are still called without streaming.
 
-## Persistence, quotas and metrics (Phase 4)
+## Persistence, quotas and metrics
 Everything uses `sqlite3` from the standard library (`MIE_DB`, default `mie.db`, created with mode `0600`).
 - **Privacy by default:** only metadata is stored (timings, provider names, error kinds, token counts, workflow
   outcome flags). Prompts, answers and full reports are stored **only** with `STORE_CONTENT=1`. Delete history any
@@ -133,20 +137,22 @@ Everything uses `sqlite3` from the standard library (`MIE_DB`, default `mie.db`,
   recorded and survives restarts. Set `<NAME>_RPD` / `<NAME>_TPD` to your free-tier daily limits: a provider that
   reaches its cap is skipped, and the router deprioritises providers above 90% of the cap. Windows are UTC
   days/months, an approximation - some providers reset at other times. Caps are your own configuration; this
-  project does not know any provider's real limits.
+  project does not know any provider's real limits. When a provider reports its own remaining quota in response headers, that
+  is used as well (see above).
 - **Metrics:** `GET /api/metrics?hours=24` (per-provider calls, success rate, p50/p95 latency, error kinds, tokens;
-  per-mode runs and average calls; workflow revision/convergence/arithmetic-mismatch counts) and
+  per-mode runs and average calls; workflow revision/convergence/arithmetic-mismatch counts; `skill`: the judge's average
+  score per provider and task kind) and
   `?format=prometheus` for scraping. The web UI has a dashboard section.
 - **Runs:** `GET /api/runs` and `GET /api/runs/{id}`; every chat response carries a `request_id` (also in the
   `X-Request-Id` header and the server log, which contains no prompt or answer text).
-- Not done: learning limits from `x-ratelimit-*` headers (provider formats are unverified), conversation threading.
+- Not supported: conversation threading.
 
 ## Evaluate before trusting it
-`python -m mie.evaluate --providers gemini,groq,nvidia --hard-only --hard 32 --hard-level 2 --modes consensus,verify --max-tokens 4096 --delay 3` runs 52 objectively checkable questions
-(`eval/questions.jsonl`) through every configured provider alone and through each mode, then prints accuracy,
+`python -m mie.evaluate --providers gemini,groq,nvidia --hard-only --hard 32 --hard-level 2 --modes consensus,verify --max-tokens 4096 --delay 3` runs objectively checkable questions
+(the hand-written set in `eval/questions.jsonl` and/or generated ones) through every configured provider alone and through each mode, then prints accuracy,
 latency and provider calls, so you can see whether consensus actually beats your best single provider.
-**Pick questions that can discriminate.** The 52 hand-written questions are easy: three strong models all score 100%, so
-nothing can be compared (a real run did exactly that). `--hard N` adds generated questions with machine-computed answers
+**Pick questions that can discriminate.** The hand-written questions are easy: strong models all score 100%, so
+nothing can be compared. `--hard N` adds generated questions with machine-computed answers
 that single models do get wrong (5-digit multiplication, modular arithmetic, weekdays, day counts, letter counting, string
 reversal, gcd, prime factors, base conversion ...); `--hard-only` skips the easy set; `--seed` makes a run reproducible;
 `--sample N` and `--categories` pick from the file set; `--repeat N` runs everything N times. The generated set has 16 task types, three of
@@ -155,8 +161,7 @@ and **broke** compared with the best single provider, which is the number to tru
 about 30 questions before believing a difference.
 
 **Run out of tokens is not the same as wrong.** Reasoning models spend their reply budget thinking; if it runs out they return
-nothing, which would be scored as a wrong answer and make the table measure thinking room instead of accuracy (a real run lost
-about 48 answers this way at 2048 tokens). The evaluator therefore retries such a call once with double the tokens (`--no-grow`
+nothing, which would be scored as a wrong answer and make the table measure thinking room instead of accuracy. The evaluator therefore retries such a call once with double the tokens (`--no-grow`
 turns that off), counts the retry in calls and tokens, and the report shows, for every row, how many questions went unanswered
 and why, plus accuracy *when answered*. The same retry is available to API users as `"grow_on_truncation": true`.
 
@@ -181,7 +186,7 @@ results, and says when the top two are within each other's confidence interval.
 When one provider clearly leads a question category, the report suggests `<NAME>_TAGS` hints for routing.
 
 **Difficulty.** `--hard-level 2|3` uses longer numbers, strings and lists (level 1 is frozen: its questions are byte-identical
-across versions so old results stay comparable). Use it when the best provider already scores about 90%: a mode cannot show it
+across versions so saved results stay comparable). Use it when the best provider already scores about 90%: a mode cannot show it
 helps if there is almost nothing left to fix.
 
 **Why did a mode win or lose?** `python -m mie.evaluate --explain eval-report.json [--only verify]` works offline on a saved
@@ -203,7 +208,7 @@ results: treat differences of a few points as noise.
 - `POST /api/chat/stream`: same body, answered as server-sent events (see above)
 - `POST /api/chat` with `{prompt | messages, system?, mode: "single"|"multi"|"consensus"|"auto"|"verify"|"agents"|"debate",
   providers?, privacy?: "any"|"no-training", max_providers?, rounds? (1-3), max_calls? (2-20), temperature?, max_tokens?}`.
-  `grow_on_truncation: true` retries once with double the tokens when a model runs out before answering. `revise_when: "any"|"agreement"|"tool"` controls when verify/agents may overrule a draft.
+  `grow_on_truncation: true` retries once with double the tokens when a model runs out before answering. `revise_when: "any"|"agreement"|"tool"` controls when verify/agents may overrule a draft. `judge_style: "select"|"synthesize"` makes the consensus/debate judge choose among the answers or rework them. Provider names are the configured ones, including tier instances such as `groq:strong`.
   Response: `answer`, `results[]`, `routing`, `consensus` and `workflow` (stages, budget, warnings; when applicable), `calls`, `skipped`.
 
 If `APP_TOKEN` is set, send `Authorization: Bearer <token>`.
@@ -240,11 +245,10 @@ people or web pages reaching the port, secrets typed into prompts, and hostile t
 - **Robustness:** 1 MB body cap, idle-socket timeout, restricted file serving (a fixed allowlist, so no path
   traversal), generic 500 errors, hostile JSON handled without crashing. `tests/test_security.py` attacks a live
   server with all of these.
-- **Review:** the installed `security-pen-testing` scanner and `senior-security` secret scanner were run over the code.
-  Its SQL-injection hits were false positives (fixed constants and an int counter; now constant statements) and its
-  XSS pattern led to the provider-counter fix above. It is a pattern scanner, not a penetration test.
+- **Review:** all SQL uses constant statements with bound parameters, and every interpolated value in the UI goes through `esc()`.
+  Pattern scanners (`security-pen-testing`, `senior-security`) are useful for review but are not a penetration test.
 - Do not pool several accounts to evade free-tier limits; that usually violates provider terms.
 
 ## Known limits of the stdlib design
 No auto-generated OpenAPI docs, no HTTP connection reuse, and a request blocked in a provider call can't be
-cancelled mid-flight (the per-call timeout bounds it). Persistence, when added, will use `sqlite3`.
+cancelled mid-flight (the per-call timeout bounds it). Persistence uses `sqlite3`.

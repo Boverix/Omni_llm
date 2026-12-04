@@ -17,10 +17,11 @@ Act as a senior Python 3.10+ engineer and multi-LLM systems architect. Reply in 
 - `mie/server.py`: HTTP layer (`http.server`), routes, auth, body limits. No business logic.
 - `mie/schemas.py`: request validation (hand-written, raises `ValidationError`) and result dataclasses.
 - `mie/providers/`: `base.py` (`Provider`, `ProviderError`, thread-safe `ProviderHealth`), `openai_compat.py` (urllib adapter), `registry.py` (presets and env construction). New provider = a `Preset` plus tests, never special cases in the orchestrator.
-- `mie/routing.py`: task profiling and provider ranking (privacy, context, health, quota headroom, tags).
-- `mie/consensus.py`: pure functions (judge prompt, JSON parsing/validation, similarity, heuristic fallback). `mie/orchestrator.py` wires modes and makes the calls.
+- `mie/routing.py`: task profiling (complexity score) and provider ranking (privacy, context, health, local and reported quota headroom, tags, bounded learned skill). `mie/ratelimit.py` parses the provider's rate-limit headers.
+- `mie/consensus.py`: pure functions (judge prompt, JSON parsing/validation, similarity, heuristic fallback). `mie/orchestrator.py` wires modes (including the quota-aware `auto` decision) and `mie/calls.py` makes the calls. `mie/workflows.py` and `mie/agents.py` hold verify/agents/debate as fixed graphs under a call budget.
+- `mie/store.py`, `mie/telemetry.py`, `mie/quota.py`, `mie/recording.py`: sqlite persistence, usage counters and metrics; `mie/cache.py`: answer cache.
 - `mie/evaluate.py` and `eval/questions.jsonl`: the evaluation harness; any claim that a mode "beats" another must come from it.
-- Model ids come only from env (`<NAME>_MODEL`). Keep providers interchangeable.
+- Model ids come only from env (`<NAME>_MODEL`, extra instances `<NAME>_MODEL_<TIER>` named `<name>:<tier>`). Keep providers interchangeable.
 
 ## 3. Security always
 - API keys only in the server process: never in responses, logs, error messages, `repr`, URLs or tests. Redirects from providers are refused.
@@ -30,7 +31,7 @@ Act as a senior Python 3.10+ engineer and multi-LLM systems architect. Reply in 
 - Bounded retries (1) only for transient errors; 429/auth trigger cooldown, not retry. Never loop unboundedly on free quotas.
 
 ## 4. Data
-- Currently stateless. When persistence is needed use `sqlite3` (stdlib) with parameterized queries only, additive migrations, no prompts stored unless the user opts in.
+- Persistence is `sqlite3` (stdlib) with parameterized queries only and additive migrations. Prompts and answers are stored only with `STORE_CONTENT=1`; tables such as `judgments` hold names and numbers only.
 
 ## 5. Known pitfalls
 - Majority or lexical agreement is not factual correctness; report it as agreement, not confidence.

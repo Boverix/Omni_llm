@@ -41,5 +41,5 @@
   The judge's own answer is never scored by itself. `judgments` holds numbers and names only (the sentinel scan covers it).
 - Tier instances are named `<name>:<tier>`; anything that derives an env-var name from a provider name must use `Provider.env_name`
   / `model_setting`, not `name.upper()`.
-- Roadmap: Phases 1-4 complete. Ideas not done: token-by-token streaming (needs provider SSE in the adapter), provider-native
-  JSON mode (unverified per provider), more non-arithmetic evaluation categories.
+- Not supported, open ideas: token-by-token streaming (needs provider SSE in the adapter), provider-native JSON mode
+  (unverified per provider), more non-arithmetic evaluation categories.
