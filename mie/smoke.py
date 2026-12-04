@@ -85,20 +85,26 @@ async def check_provider(p: Provider, timeout: float = 30.0, check_models: bool 
         p.timeout = saved
 
 
+def _names(p: Provider) -> tuple[str, str]:
+    """(NAME for <NAME>_API_KEY etc., the setting holding the model id). Tier instances like 'groq:strong' use GROQ_MODEL_STRONG."""
+    n = p.env_name or p.name.upper()
+    return n, p.model_setting or f"{n}_MODEL"
+
+
 def _name_warnings(p: Provider) -> list[str]:
     """Mistakes that show up in the MODEL setting itself."""
-    n = p.name.upper()
+    n, setting = _names(p)
     out = []
     if p.model.startswith(("http://", "https://")):
-        out.append(f"the model name looks like a URL: did you put the address in {n}_MODEL? "
+        out.append(f"the model name looks like a URL: did you put the address in {setting}? "
                    f"It belongs in {n}_BASE_URL; the model is the name the server serves")
     if any(c.isspace() for c in p.model):
-        out.append(f"the model name contains whitespace: check {n}_MODEL in .env (a trailing '# comment' or stray text?)")
+        out.append(f"the model name contains whitespace: check {setting} in .env (a trailing '# comment' or stray text?)")
     return out
 
 
 async def _check_models(p: Provider, timeout: float, out: dict) -> None:
-    n = p.name.upper()
+    n, setting = _names(p)
     try:
         names = await list_models_tracked(p, timeout)
     except Exception as e:                      # a missing /models endpoint is common and not fatal
@@ -108,7 +114,7 @@ async def _check_models(p: Provider, timeout: float, out: dict) -> None:
     out["models_listed"] = status in ("exact", "equivalent")
     if status == "needs_full_id":
         out["suggested_model"] = listed_id
-        out["warnings"].append(f"the provider lists this model as '{listed_id}': set {n}_MODEL to exactly that "
+        out["warnings"].append(f"the provider lists this model as '{listed_id}': set {setting} to exactly that "
                                "(APIs with vendor prefixes reject the bare name)")
     elif status == "missing":
         shown = ", ".join(names[:5]) + (f" (+{len(names) - 5} more)" if len(names) > 5 else "")
@@ -136,6 +142,7 @@ async def _check_chat(p: Provider, timeout: float, out: dict):
             out["warnings"].append("reply did not contain 'OK' (model may ignore instructions)")
         if not out["usage_reported"]:
             out["warnings"].append("no token usage reported: token quotas will not be tracked for this provider")
+        out["limits_reported"] = bool(p.health.snapshot()["reported"])
     return res
 
 
@@ -148,14 +155,15 @@ def _explain_failure(p: Provider, res, out: dict) -> None:
     if out.get("suggested_model") and res.error_kind == "bad_request":
         hint = (f"the model id is wrong: the provider lists it as '{out['suggested_model']}'. "
                 f"Set <NAME>_MODEL to exactly that")
+    n, setting = _names(p)
     out.update(error_kind=res.error_kind, error=(res.error or "")[:200],
-               hint=hint.replace("<NAME>", p.name.upper()).replace("<name>", p.name))
+               hint=hint.replace("<NAME>_MODEL", setting).replace("<NAME>", n).replace("<name>", p.name))
 
 
 async def _check(p: Provider, timeout: float, check_models: bool) -> dict:
     out: dict = {"provider": p.name, "model": p.model, "models_listed": None, "chat_ok": False, "latency_ms": None,
                  "error_kind": None, "error": None, "hint": None, "suggested_model": None, "usage_reported": False,
-                 "finish_reason": None, "warnings": _name_warnings(p)}
+                 "finish_reason": None, "limits_reported": False, "warnings": _name_warnings(p)}
     if check_models:
         await _check_models(p, timeout, out)
     res = await _check_chat(p, timeout, out)
@@ -169,12 +177,12 @@ async def _check(p: Provider, timeout: float, check_models: bool) -> dict:
 
 
 def format_report(results: list[dict]) -> str:
-    lines = [f"{'provider':<12}{'model':<34}{'chat':<6}{'ms':>6}  {'listed':<7}{'usage':<6}"]
+    lines = [f"{'provider':<12}{'model':<34}{'chat':<6}{'ms':>6}  {'listed':<7}{'usage':<6}{'limits':<6}"]
     for r in results:
         listed = {True: "yes", False: "NO", None: "n/a"}[r["models_listed"]]
         lines.append(f"{r['provider']:<12}{r['model'][:32]:<34}{'OK' if r['chat_ok'] else 'FAIL':<6}"
                      f"{r['latency_ms'] if r['latency_ms'] is not None else '-':>6}  {listed:<7}"
-                     f"{'yes' if r['usage_reported'] else 'no':<6}")
+                     f"{'yes' if r['usage_reported'] else 'no':<6}{'yes' if r.get('limits_reported') else 'no':<6}")
         if not r["chat_ok"]:
             lines.append(f"    -> [{r['error_kind']}] {r['error']}\n    -> {r['hint']}")
         lines += [f"    ! {w}" for w in r["warnings"]]
@@ -212,7 +220,7 @@ def _run(a: argparse.Namespace, providers: dict) -> int:
             return 1
         shown = [n for n in names if a.filter.lower() in n.lower()]
         print("\n".join(shown[:200]) + (f"\n... and {len(shown) - 200} more (use --filter)" if len(shown) > 200 else ""))
-        print(f"# {len(shown)} of {len(names)} models; set {a.list.upper()}_MODEL to one of them exactly", file=sys.stderr)
+        print(f"# {len(shown)} of {len(names)} models; set {_names(providers[a.list])[1]} to one of them exactly", file=sys.stderr)
         return 0
     wanted = [n for n in a.providers.split(",") if n]
     unknown = [n for n in wanted if n not in providers]

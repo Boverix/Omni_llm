@@ -12,7 +12,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from mie.cache import DEDUP_WAIT_S, ResponseCache
 from mie.calls import REQUEST_ID, add_observer, list_models_tracked
@@ -206,7 +206,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, row) if row else self._error(404, "run not found")
         parts = path.split("/")  # ['', 'api', 'providers', name, 'models']
         if len(parts) == 5 and parts[2] == "providers" and parts[4] == "models":
-            p = self.server.providers.get(parts[3])
+            p = self.server.providers.get(unquote(parts[3]))   # tier instances are named like groq:strong, which clients may encode
             if p is None:
                 return self._error(404, "provider not configured")
             try:

@@ -14,8 +14,11 @@ def env_names_in_code() -> set[str]:
     for f in (ROOT / "mie").rglob("*.py"):
         src = f.read_text()
         found |= set(re.findall(r'(?:env|environ)\.get\(\s*["\']([A-Z][A-Z0-9_]+)["\']', src))
-        found |= set(re.findall(r'\b(?:num|_int|_float)\((?:env,\s*)?["\']([A-Z][A-Z0-9_]+)["\']', src))
+        found |= set(re.findall(r'\b(?:num|_int|_float|_env_float)\((?:env,\s*)?["\']([A-Z][A-Z0-9_]+)["\']', src))
         found |= {"<NAME>_" + m for m in re.findall(r'f"\{name\.upper\(\)\}_([A-Z_]+)"', src)}
+        for m in re.findall(r'_get\(env, name, tier, "([A-Z_]+)"\)', src):      # per-provider setting, tier may override it
+            found |= {f"<NAME>_{m}", f"<NAME>_<TIER>_{m}"}
+    found = {"<NAME>_MODEL_<TIER>" if n == "<NAME>_MODEL_" else n for n in found}   # f"{name.upper()}_MODEL_{tier}"
     return found
 
 
@@ -34,7 +37,7 @@ class ConfigurationReferenceTests(unittest.TestCase):
     def test_example_env_file_mentions_the_main_settings(self):
         example = (ROOT / ".env.example").read_text()
         for name in ("APP_TOKEN", "MIE_ALLOWED_HOSTS", "MIE_TRUST_PROXY", "MIE_TRUSTED_PROXIES", "MIE_MAX_CONNECTIONS",
-                     "MIE_CACHE_TTL", "MIE_DB", "STORE_CONTENT", "SENSITIVE_FILTER", "JUDGE_PROVIDER", "NVIDIA_MODEL"):
+                     "MIE_CACHE_TTL", "MIE_DB", "STORE_CONTENT", "SENSITIVE_FILTER", "JUDGE_PROVIDER", "NVIDIA_MODEL", "MIE_ADAPTIVE", "MIE_AUTO_MIN_HEADROOM", "MIE_AUTO_CONSENSUS_SHARE", "MODEL_<TIER>"):
             self.assertIn(name, example, name)
 
 

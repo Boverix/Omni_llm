@@ -22,9 +22,23 @@ servers `OLLAMA`, `LMSTUDIO`, `LLAMACPP`.
 | `<NAME>_RPD` | none | Requests per UTC day; the provider is skipped once used up (counted across the server and the CLI tools). |
 | `<NAME>_TPD` | none | Tokens per UTC day, same behaviour. |
 | `<NAME>_TIMEOUT` | 45 s (local servers 180 s) | Seconds per call. |
+| `<NAME>_MODEL_<TIER>` | none | Adds a second (third, ...) model behind the same account and key, as its own provider called `<name>:<tier>` (for example `GROQ_MODEL_STRONG=...` gives `groq:strong`). Each instance has its own counters, cooldowns and quota limits, and gets the tag `<tier>` (use `fast` or `strong` to feed routing). `<TIER>` is letters and digits. Use the instance name in `MIE_PREFER`, `providers` and `JUDGE_PROVIDER`. Instances of one provider share the provider's real account limits, which MIE cannot see unless the provider reports them in headers. |
+| `<NAME>_<TIER>_RPM` | inherited | Per-tier override of the limits above: `<NAME>_<TIER>_RPM`, `<NAME>_<TIER>_RPD`, `<NAME>_<TIER>_TPD`, `<NAME>_<TIER>_CONTEXT`, `<NAME>_<TIER>_TAGS` and `<NAME>_<TIER>_TIMEOUT`. Without an override the tier uses the provider's own `<NAME>_...` value. |
 | `CLOUDFLARE_ACCOUNT_ID` | none | Required for Cloudflare Workers AI. |
 | `MIE_PREFER` | none | Comma list of provider names, best first (`groq,nvidia,gemini`). Automatic ordering (single mode, and which providers answer in consensus/debate/verify) follows it. It yields when a provider is unavailable or within 10% of its daily cap. Without it, ties break alphabetically. `python -m mie.evaluate` prints a suggested value from your own results. |
 | `JUDGE_PROVIDER` | none | Preferred judge for `consensus`/`debate`. Set it to a fast provider when you also use a slow local model. |
+
+## Routing and quota
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MIE_AUTO_MIN_HEADROOM` | `0.2` | `auto` mode only uses consensus for a complex task while every provider that would take part has at least this fraction (0-1) of its quota left; otherwise the best single provider answers. Headroom is the tightest of: local RPM window, daily request cap, and the remaining quota the provider reports in its own response headers. Providers with no known limit never block. |
+| `MIE_AUTO_CONSENSUS_SHARE` | off | Optional cap (0-1) on how many of the last 20 `auto` requests may use consensus, e.g. `0.3` keeps most traffic on one provider even when many tasks look complex. |
+| `MIE_ADAPTIVE` | off | `1` lets routing learn from the consensus judge: each judged answer is stored as a number per provider and task kind (never any text), and once a provider has 5 or more judged answers for a kind it moves up or down by at most 1 point against the average (full effect at 20). `MIE_PREFER` still outranks it. A judge can be biased, so judge your own results first: `GET /api/metrics` lists the table under `skill`, and `python -m mie.evaluate` shows whether consensus is better at all. |
+
+Real quota: whatever a provider reports in `x-ratelimit-*` / `ratelimit-*` headers (remaining requests and tokens, reset time) is used
+automatically; nothing is configured and no provider's limits are assumed. A reported count of zero keeps that provider out until its
+stated reset (at most 6 hours). `python -m mie.smoke` has a `limits` column showing whether each provider sends them.
 
 ## Server and security
 

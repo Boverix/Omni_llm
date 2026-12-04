@@ -4,16 +4,64 @@ from __future__ import annotations
 import logging
 import os
 import random
+import threading
+from collections import deque
 
 from mie.calls import Budget, _call, _call_grow, _fan_out, judge_results, total_tokens
 from mie.providers.base import Provider
-from mie.routing import classify, rank
+from mie.routing import classify, headroom, rank
 from mie.schemas import ChatRequest, ChatResponse, ProviderResult
 from mie.workflows import run_workflow
 
 log = logging.getLogger("mie.orchestrator")
 
 DEFAULT_MULTI, DEFAULT_CONSENSUS = 6, 3
+AUTO_WINDOW = 20                        # how many recent `auto` decisions the escalation share is measured over
+_auto_history: deque = deque(maxlen=AUTO_WINDOW)   # True = that request was escalated to consensus
+_auto_lock = threading.Lock()
+
+
+def reset_auto_history() -> None:
+    with _auto_lock:
+        _auto_history.clear()
+
+
+def _env_float(name: str, default: float | None, lo: float, hi: float) -> float | None:
+    try:
+        v = float(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return v if lo <= v <= hi else default
+
+
+def _auto_decision(req: ChatRequest, routing) -> tuple[str, str]:
+    """`auto`: one routed provider for simple tasks; consensus for complex ones - but only while that is affordable.
+
+    Consensus costs several calls plus a judge. It is skipped (the best single provider answers instead) when
+    * a provider that would take part is nearly out of quota (below MIE_AUTO_MIN_HEADROOM, default 0.2), or
+    * the share of the last auto requests that already used consensus has reached MIE_AUTO_CONSENSUS_SHARE (off unless set).
+    """
+    mode, why = _auto_wanted(req, routing)
+    with _auto_lock:
+        share = _env_float("MIE_AUTO_CONSENSUS_SHARE", None, 0.0, 1.0)
+        if mode == "consensus" and share is not None and _auto_history and sum(_auto_history) / len(_auto_history) >= share:
+            mode, why = "single", f"{sum(_auto_history)} of the last {len(_auto_history)} auto requests used consensus (cap {share:.0%})"
+        _auto_history.append(mode == "consensus")
+    return mode, why
+
+
+def _auto_wanted(req: ChatRequest, routing) -> tuple[str, str]:
+    usable = routing.ranked
+    if routing.profile.complexity != "high":
+        return "single", "simple task"
+    if len(usable) < 2:
+        return "single", "fewer than two providers usable"
+    floor = _env_float("MIE_AUTO_MIN_HEADROOM", 0.2, 0.0, 1.0)
+    k = req.max_providers or DEFAULT_CONSENSUS
+    low = [p.name for p in usable[:k] if (h := headroom(p)) is not None and h < floor]
+    if low:
+        return "single", f"quota low on {', '.join(low)} (below {floor:.0%} headroom): consensus would spend the rest"
+    return "consensus", "complex task with enough quota"
 
 
 async def run_chat(
@@ -22,9 +70,13 @@ async def run_chat(
     routing = rank(classify(req), providers, req)
     usable = routing.ranked
     mode = req.mode
-    if mode == "auto":  # simple tasks -> one routed provider; complex -> consensus of the best few
-        mode = "consensus" if routing.profile.complexity == "high" and len(usable) >= 2 else "single"
+    auto_note = None
+    if mode == "auto":
+        mode, why = _auto_decision(req, routing)
+        auto_note = {"chose": mode, "why": why}
     base = dict(requested_mode=req.mode, routing=routing.to_dict(), skipped=routing.excluded)
+    if auto_note:
+        base["routing"]["auto"] = auto_note
 
     if mode in ("debate", "verify", "agents"):
         resp = await run_workflow(req, routing, timeout, rng)

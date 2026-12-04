@@ -23,7 +23,8 @@ def open_telemetry(env: dict[str, str], *, store_content: bool = False, memory_i
             return None
         path = ":memory:"
     days = env.get("MIE_RETENTION_DAYS", "").strip()
-    return Telemetry(Store(path, store_content=store_content), int(days) if days.isdigit() and int(days) > 0 else None)
+    return Telemetry(Store(path, store_content=store_content), int(days) if days.isdigit() and int(days) > 0 else None,
+                     adaptive=env.get("MIE_ADAPTIVE", "").strip() == "1")
 
 
 def attach_cli_recording(providers: dict[str, Provider], env: dict[str, str], disabled: bool = False) -> Telemetry | None:

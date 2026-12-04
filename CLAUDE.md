@@ -35,5 +35,11 @@
 - A reviewer model can be wrong and overrule a right draft: any change to `verify`/`agents` is judged by `review fixed N, broke M` from
   `python -m mie.evaluate`, not by how plausible it sounds. Routing order for ties is `MIE_PREFER`, then alphabetical.
 - Evaluation claims need the diagnostics (`judge decided N/M`) and the paired fixed/broke numbers, never accuracy alone.
+- Rate-limit headers (`mie/ratelimit.py`) are hostile input like everything else from a provider: bounded, linear, never raising;
+  a count of zero blocks a provider only until the stated reset and never longer than `MAX_LIMIT_BLOCK`.
+- Routing adjustments from learned data (judge scores, reported headroom) are bounded and must stay far below `PREFER_BONUS`.
+  The judge's own answer is never scored by itself. `judgments` holds numbers and names only (the sentinel scan covers it).
+- Tier instances are named `<name>:<tier>`; anything that derives an env-var name from a provider name must use `Provider.env_name`
+  / `model_setting`, not `name.upper()`.
 - Roadmap: Phases 1-4 complete. Ideas not done: token-by-token streaming (needs provider SSE in the adapter), provider-native
   JSON mode (unverified per provider), more non-arithmetic evaluation categories.

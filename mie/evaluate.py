@@ -52,7 +52,8 @@ def is_correct(text: str | None, expect: str) -> bool:
     return bool(re.search(expect, extract_answer(text), re.I))
 
 
-async def _run_one(cfg: dict, q: dict, providers: dict[str, Provider], max_tokens: int = 512, grow: bool = False) -> dict:
+async def _run_one(cfg: dict, q: dict, providers: dict[str, Provider], max_tokens: int = 512, grow: bool = False,
+                   save_answers: bool = False) -> dict:
     req = ChatRequest(prompt=q["question"] + INSTRUCTION, temperature=0.0, max_tokens=max_tokens, grow=grow, **cfg["request"])
     start = time.monotonic()
     resp = await run_chat(req, providers)
@@ -61,7 +62,7 @@ async def _run_one(cfg: dict, q: dict, providers: dict[str, Provider], max_token
     stages = w.get("stages") or []
     draft = stages[0].get("output") if w.get("name") in ("verify", "agents") and stages and stages[0].get("ok") else None
     truncated = sum(r.error_kind == "truncated" for r in resp.results) + sum(j.get("error_kind") == "truncated" for j in judge_calls)
-    return {"id": q["id"], "category": q["category"], "correct": is_correct(resp.answer, q["expect"]),
+    row = {"id": q["id"], "category": q["category"], "correct": is_correct(resp.answer, q["expect"]),
             "question": q["question"][:300], "gold": q.get("gold"), "unanswered_truncated": resp.answer is None and truncated > 0,
             "answered": resp.answer is not None, "calls": resp.calls, "tokens": resp.tokens, "mode": resp.mode,
             "latency_s": round(time.monotonic() - start, 2), "answer": extract_answer(resp.answer)[:120],
@@ -75,18 +76,28 @@ async def _run_one(cfg: dict, q: dict, providers: dict[str, Provider], max_token
             "truncated": truncated,
             "failed_calls": sum(not r.ok for r in resp.results) + sum(not j.get("ok") for j in judge_calls),
             "warnings": [x[:120] for x in (c.get("warnings", []) + w.get("warnings", []))][:5]}
+    if save_answers:   # lets --regrade re-score this run offline after a fix to the answer key, without spending quota
+        row.update(expect=q["expect"], answer_full=(resp.answer or "")[:MAX_SAVED], draft_full=(draft or "")[:MAX_SAVED] if draft else None)
+    return row
 
 
 MULTI_MODES = ("consensus", "debate", "multi")
+MAX_SAVED = 4000   # characters of a full answer kept per row with --save-answers
+
+
+JUDGE_POLICIES = {"synth": "synthesize"}   # consensus:synth / debate:synth -> the judge rewrites instead of choosing
 
 
 def parse_mode(spec: str) -> tuple[str, str | None]:
-    """'verify:tool' -> ('verify', 'tool'). Only verify/agents take a policy (see workflows._revision_allowed)."""
+    """'verify:tool' -> ('verify', 'tool'); 'consensus:synth' -> ('consensus', 'synth').
+    verify/agents take a revision policy (see workflows._revision_allowed); consensus/debate take a judge style."""
     mode, _, policy = spec.partition(":")
     if mode not in ("single", "multi", "consensus", "auto", "debate", "verify", "agents"):
         raise ValueError(f"unknown mode {mode!r}")
-    if policy and (mode not in ("verify", "agents") or policy not in REVISE_WHEN):
-        raise ValueError(f"{spec!r}: only verify/agents accept a policy, one of {', '.join(REVISE_WHEN)}")
+    if policy:
+        allowed = REVISE_WHEN if mode in ("verify", "agents") else tuple(JUDGE_POLICIES) if mode in ("consensus", "debate") else ()
+        if policy not in allowed:
+            raise ValueError(f"{spec!r}: verify/agents accept {', '.join(REVISE_WHEN)}; consensus/debate accept {', '.join(JUDGE_POLICIES)}")
     return mode, policy or None
 
 
@@ -97,7 +108,9 @@ def configurations(providers: dict[str, Provider], modes: list[str], max_provide
             continue
         mode, policy = parse_mode(m)
         req: dict = {"mode": mode}
-        if policy:
+        if policy in JUDGE_POLICIES:
+            req["judge_style"] = JUDGE_POLICIES[policy]
+        elif policy:
             req["revise_when"] = policy
         if max_providers and mode in MULTI_MODES:      # e.g. 2 answerers + a third provider left over as an independent judge
             req["max_providers"] = max_providers
@@ -142,7 +155,8 @@ def _diagnostics(rows: list[dict]) -> dict:
 
 
 async def evaluate(providers: dict[str, Provider], questions: list[dict], modes: list[str], delay: float = 0.0,
-                   max_tokens: int = 512, repeat: int = 1, grow: bool = False, max_providers: int | None = None) -> dict:
+                   max_tokens: int = 512, repeat: int = 1, grow: bool = False, max_providers: int | None = None,
+                   save_answers: bool = False) -> dict:
     """Run every configuration over every question (`repeat` times: model answers vary between runs even at temperature 0)."""
     report = {}
     for cfg in configurations(providers, modes, max_providers):
@@ -150,25 +164,53 @@ async def evaluate(providers: dict[str, Provider], questions: list[dict], modes:
         for rep in range(repeat):
             for q in questions:  # sequential: be gentle with free-tier rate limits
                 qq = {**q, "id": f"{q['id']}#{rep + 1}"} if repeat > 1 else q
-                rows.append(await _run_one(cfg, qq, providers, max_tokens, grow))
+                rows.append(await _run_one(cfg, qq, providers, max_tokens, grow, save_answers))
                 if delay:
                     await asyncio.sleep(delay)
-        n = len(rows)
-        correct = sum(r["correct"] for r in rows)
-        lo, hi = wilson(correct, n)
-        report[cfg["name"]] = {
-            "accuracy": round(correct / n, 3) if n else None, "ci95": [round(lo, 3), round(hi, 3)],
-            "correct_when_answered": (round(correct / sum(r["answered"] for r in rows), 3)
-                                      if sum(r["answered"] for r in rows) else None),
-            "answered": sum(r["answered"] for r in rows), "questions": n,
-            "calls": sum(r["calls"] for r in rows),
-            "avg_latency_s": round(sum(r["latency_s"] for r in rows) / n, 2) if n else None,
-            "by_category": {c: round(sum(r["correct"] for r in rows if r["category"] == c) /
-                                     sum(1 for r in rows if r["category"] == c), 3)
-                            for c in sorted({r["category"] for r in rows})},
-            "diagnostics": _diagnostics(rows), "rows": rows,
-        }
+        report[cfg["name"]] = _summarize(rows)
     return report
+
+
+def _summarize(rows: list[dict]) -> dict:
+    """One configuration's result block from its per-question rows (also used to re-score a saved run)."""
+    n = len(rows)
+    correct = sum(r["correct"] for r in rows)
+    lo, hi = wilson(correct, n)
+    return {
+        "accuracy": round(correct / n, 3) if n else None, "ci95": [round(lo, 3), round(hi, 3)],
+        "correct_when_answered": (round(correct / sum(r["answered"] for r in rows), 3)
+                                  if sum(r["answered"] for r in rows) else None),
+        "answered": sum(r["answered"] for r in rows), "questions": n,
+        "calls": sum(r["calls"] for r in rows),
+        "avg_latency_s": round(sum(r["latency_s"] for r in rows) / n, 2) if n else None,
+        "by_category": {c: round(sum(r["correct"] for r in rows if r["category"] == c) /
+                                 sum(1 for r in rows if r["category"] == c), 3)
+                        for c in sorted({r["category"] for r in rows})},
+        "diagnostics": _diagnostics(rows), "rows": rows,
+    }
+
+
+def regrade(report: dict, answer_key: dict[str, str] | None = None) -> tuple[dict, dict]:
+    """Re-score a saved report (made with --save-answers) offline. `answer_key` maps question id -> corrected expected
+    pattern; ids missing from it keep the pattern saved in the row. Returns (new report, {changed, regraded, skipped})."""
+    out, stats = {}, {"changed": 0, "regraded": 0, "skipped": 0}
+    for name, r in report.items():
+        rows = []
+        for row in r["rows"]:
+            row = dict(row)
+            if "answer_full" not in row:
+                stats["skipped"] += 1
+            else:
+                expect = (answer_key or {}).get(str(row["id"]).split("#")[0], row["expect"])
+                before = row["correct"]
+                row["expect"], row["correct"] = expect, is_correct(row["answer_full"], expect)
+                if row.get("draft_full") is not None:
+                    row["draft_correct"] = is_correct(row["draft_full"], expect)
+                stats["regraded"] += 1
+                stats["changed"] += before != row["correct"]
+            rows.append(row)
+        out[name] = _summarize(rows)
+    return out, stats
 
 
 async def preflight(providers: dict[str, Provider], timeout: float = 25.0) -> tuple[dict[str, Provider], dict[str, str]]:
@@ -340,7 +382,40 @@ def suggest(report: dict) -> list[str]:
            f"  MIE_PREFER={','.join(order)}", f"  JUDGE_PROVIDER={order[0]}"]
     if second["ci95"][1] >= top["ci95"][0] and second["accuracy"] >= top["accuracy"] - 0.2:
         out.append(f"  note: {order[0]} and {order[1]} are within each other's confidence interval; their order is a hint, not a finding.")
-    return out
+    return out + _route_suggestions(singles)
+
+
+CATEGORY_KIND = {"code": "code", "math": "reasoning", "logic": "reasoning", "trap": "reasoning", "fact": "research"}
+MIN_CATEGORY_N = 5     # fewer questions than this per provider and category say nothing about who is better
+MIN_CATEGORY_GAP = 0.2
+
+
+def _tags_setting(name: str) -> str:
+    return "_".join(name.upper().split(":")) + "_TAGS"      # 'groq:strong' -> GROQ_STRONG_TAGS
+
+
+def _route_suggestions(singles: dict) -> list[str]:
+    """Which provider is clearly best at each kind of question, as `<NAME>_TAGS` routing hints. Only when the lead is large
+    and the category has enough questions; a hint to try, not a finding (the best was picked after seeing the results)."""
+    cats: dict[str, dict[str, tuple[int, int]]] = {}
+    for name, r in singles.items():
+        for row in r.get("rows", []):
+            k, n = cats.setdefault(row["category"], {}).get(name, (0, 0))
+            cats[row["category"]][name] = (k + bool(row["correct"]), n + 1)
+    tags: dict[str, set[str]] = {}
+    lines = []
+    for cat, per in sorted(cats.items()):
+        kind = CATEGORY_KIND.get(cat) or ("reasoning" if cat.startswith("hard-") else None)
+        scored = sorted(((k / n, name, n) for name, (k, n) in per.items() if n >= MIN_CATEGORY_N), reverse=True)
+        if not kind or len(scored) < 2 or scored[0][0] - scored[1][0] < MIN_CATEGORY_GAP:
+            continue
+        tags.setdefault(scored[0][1], set()).add(kind)
+        lines.append(f"  {cat}: {scored[0][1]} {scored[0][0]:.0%} vs next {scored[1][1]} {scored[1][0]:.0%} (n={scored[0][2]})")
+    if not tags:
+        return []
+    return (["", "clear category leaders among single providers (tags make routing prefer them for that kind of task):"] + lines
+            + [f"  {_tags_setting(n)}={','.join(sorted(t))}" for n, t in sorted(tags.items())]
+            + ["  These come from small samples: treat them as something to try, then re-check with --repeat."])
 
 
 def _result_rows(report: dict) -> list[str]:
@@ -437,6 +512,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--repeat", type=int, default=1, help="run the whole set N times (1-5); answers vary between runs")
     ap.add_argument("--no-grow", action="store_true", help="do not retry once with more tokens when a model runs out before answering")
     ap.add_argument("--explain", type=Path, metavar="REPORT", help="show, per question, what each mode fixed or broke in a saved report, then exit")
+    ap.add_argument("--save-answers", action="store_true", help="keep each full answer and its answer key in the report so --regrade can re-score it offline")
+    ap.add_argument("--regrade", type=Path, metavar="REPORT", help="re-score a report saved with --save-answers against the CURRENT question files (no provider calls), then exit")
     ap.add_argument("--only", default="", help="with --explain: only configs starting with this (e.g. verify)")
     ap.add_argument("--max-tokens", type=int, default=512, help="reply budget; reasoning models may need 1024 or more")
     return ap
@@ -451,6 +528,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"cannot read {a.explain}: {e}", file=sys.stderr)
             return 2
         return 0
+    if a.regrade:
+        return _regrade_cli(a)
     if not 1 <= a.repeat <= 5:
         print("--repeat must be between 1 and 5", file=sys.stderr)
         return 2
@@ -469,6 +548,41 @@ def main(argv: list[str] | None = None) -> int:
             recording.detach()
 
 
+def _question_list(a: argparse.Namespace) -> list[dict]:
+    """The questions selected by the command-line flags (file set, sampling, generated hard ones)."""
+    questions = [] if a.hard_only else load_questions(a.questions)
+    if a.categories:
+        keep = {c for c in a.categories.split(",") if c}
+        questions = [q for q in questions if q["category"] in keep]
+    if a.sample:
+        questions = random.Random(a.seed).sample(questions, min(a.sample, len(questions)))
+    elif a.limit:
+        questions = questions[:a.limit]
+    if a.hard:
+        questions += generate(a.hard, a.seed, a.hard_level)
+    return questions
+
+
+def _regrade_cli(a: argparse.Namespace) -> int:
+    try:
+        report = json.loads(a.regrade.read_text())
+        key = {q["id"]: q["expect"] for q in load_questions(a.questions)}
+        if a.hard:
+            key.update({q["id"]: q["expect"] for q in generate(a.hard, a.seed, a.hard_level)})
+        new, stats = regrade(report, key)
+    except (OSError, ValueError, KeyError) as e:
+        print(f"cannot regrade {a.regrade}: {e}", file=sys.stderr)
+        return 2
+    if not stats["regraded"]:
+        print("This report has no saved answers: run the evaluation with --save-answers first.", file=sys.stderr)
+        return 2
+    a.out.write_text(json.dumps(new, indent=1))
+    print(format_table(new, a.max_tokens))
+    print(f"Regraded {stats['regraded']} answers against the current answer key ({stats['changed']} changed, "
+          f"{stats['skipped']} without saved answers). Written to {a.out}")
+    return 0
+
+
 def _run(a: argparse.Namespace, providers: dict[str, Provider]) -> int:
     wanted = [n for n in a.providers.split(",") if n]
     unknown = [n for n in wanted if n not in providers]
@@ -485,16 +599,7 @@ def _run(a: argparse.Namespace, providers: dict[str, Provider]) -> int:
         if not providers:
             print("No provider passed the pre-check; fix them with python -m mie.smoke.", file=sys.stderr)
             return 2
-    questions = [] if a.hard_only else load_questions(a.questions)
-    if a.categories:
-        keep = {c for c in a.categories.split(",") if c}
-        questions = [q for q in questions if q["category"] in keep]
-    if a.sample:
-        questions = random.Random(a.seed).sample(questions, min(a.sample, len(questions)))
-    elif a.limit:
-        questions = questions[:a.limit]
-    if a.hard:
-        questions += generate(a.hard, a.seed, a.hard_level)
+    questions = _question_list(a)
     if not questions:
         print("No questions selected.", file=sys.stderr)
         return 2
@@ -516,7 +621,7 @@ def _run(a: argparse.Namespace, providers: dict[str, Provider]) -> int:
     pkg_logger.setLevel(logging.ERROR)    # one warning per failed attempt would bury the table; the report counts them instead
     try:
         report = asyncio.run(evaluate(providers, questions, modes, a.delay, a.max_tokens, a.repeat, grow=not a.no_grow,
-                                      max_providers=a.max_providers))
+                                      max_providers=a.max_providers, save_answers=a.save_answers))
     finally:
         pkg_logger.setLevel(old_level)
     a.out.write_text(json.dumps(report, indent=1))

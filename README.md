@@ -37,6 +37,14 @@ Find valid model ids for your key: `GET /api/providers/<name>/models`. A provide
   requirement (`privacy: "no-training"`), provider health and cooldowns, local RPM headroom, observed latency, and
   capability tags you set per provider (`<NAME>_TAGS`, `<NAME>_CONTEXT`). Every response includes the ranking and
   why providers were excluded.
+- **Quota learned from the provider**: whatever a provider reports in `x-ratelimit-*` / `ratelimit-*` headers (remaining requests and
+  tokens, reset time) feeds routing and keeps an exhausted provider out until its reset; `python -m mie.smoke` shows which providers
+  send them. `auto` mode uses consensus for complex tasks only while the providers involved have headroom (`MIE_AUTO_MIN_HEADROOM`,
+  optional `MIE_AUTO_CONSENSUS_SHARE`); complexity is a transparent score (reasons are in the routing output).
+- **Several models per account**: `GROQ_MODEL_STRONG=...` adds the provider `groq:strong` with its own counters and tag.
+- **Adaptive preference (opt-in, `MIE_ADAPTIVE=1`)**: the consensus judge's scores are stored as numbers per provider and task
+  kind and nudge routing by at most 1 point once enough answers were judged; `MIE_PREFER` still wins. Check it against your own
+  evaluation before relying on it: a judge can be biased.
 - Per-provider health: circuit breaker, `Retry-After` cooldowns, local RPM guard, one bounded retry.
 - **Local models** (Ollama, LM Studio, llama.cpp): set `<NAME>_MODEL`, no key needed. They count as `no-training`
   providers, so `privacy: "no-training"` requests can use them; slower models get a 180 s default timeout.
@@ -166,6 +174,11 @@ debate it did not take part in (the report shows `judge also wrote an answer in 
 
 **Which provider should I prefer?** The report ends with a suggested `MIE_PREFER=...` and `JUDGE_PROVIDER=...` from the single-provider
 results, and says when the top two are within each other's confidence interval.
+
+**Keep answers, re-score later.** `--save-answers` stores each full answer and its answer key; after fixing a too-strict pattern in
+`eval/questions.jsonl`, `python -m mie.evaluate --regrade eval-report.json` re-scores the saved run with no provider calls.
+`--modes consensus:synth` compares the judge rewriting the answers (mixture-of-agents style) against the default of choosing among them.
+When one provider clearly leads a question category, the report suggests `<NAME>_TAGS` hints for routing.
 
 **Difficulty.** `--hard-level 2|3` uses longer numbers, strings and lists (level 1 is frozen: its questions are byte-identical
 across versions so old results stay comparable). Use it when the best provider already scores about 90%: a mode cannot show it

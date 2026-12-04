@@ -35,6 +35,14 @@ Return ONLY one JSON object, no prose, with this shape:
 Scores are integers 0-10."""
 
 
+# Mixture-of-agents style aggregation (Wang et al. 2024, "Mixture-of-Agents"): the aggregator is told that candidates may
+# be wrong and must be critically synthesised rather than copied. Offered per request (judge_style) and measured, not assumed.
+SYNTHESIS_RULE = """
+Synthesis mode: do NOT simply pick or copy one candidate. Treat every candidate as possibly wrong or biased. Work the
+problem out yourself, keep only what you have verified, resolve disagreements by checking the reasoning (not by counting
+votes), and write final_answer as your own corrected answer."""
+
+
 # -- similarity (diagnostic only) -------------------------------------------------
 _TOKEN = re.compile(r"[a-z0-9]+(?:\.[0-9]+)?")
 
@@ -73,14 +81,15 @@ def label_results(results: list[ProviderResult], rng: random.Random | None = Non
     return {f"R{i}": r for i, r in enumerate(ok, 1)}
 
 
-def build_judge_messages(question: list[Message], labeled: dict[str, ProviderResult]) -> list[Message]:
+def build_judge_messages(question: list[Message], labeled: dict[str, ProviderResult], style: str = "select") -> list[Message]:
     q = "\n".join(f"[{m.role}] {m.content}" for m in question)
     parts = [f"<question>\n{q[:20000]}\n</question>"]
     for label, r in labeled.items():
         body = r.text[:MAX_RESPONSE_CHARS].replace("</response", "</ response")  # cannot close the tag early
         parts.append(f'<response id="{label}">\n{body}\n</response>')
     parts.append("Evaluate the responses and return the JSON object.")
-    return [Message("system", JUDGE_SYSTEM), Message("user", "\n\n".join(parts))]
+    system = JUDGE_SYSTEM + (SYNTHESIS_RULE if style == "synthesize" else "")
+    return [Message("system", system), Message("user", "\n\n".join(parts))]
 
 
 # -- judge output parsing ---------------------------------------------------------
