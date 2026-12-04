@@ -117,6 +117,20 @@ class SaveAndRegradeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(ev.main(["--regrade", str(plain), "--questions", str(qfile)]), 2)
 
 
+class ProgressTests(unittest.IsolatedAsyncioTestCase):
+    async def test_one_line_per_question_without_any_text(self):
+        lines = []
+        ps = {"a": FakeProvider("a", text=answers(QUESTIONS[:2]))}
+        await ev.evaluate(ps, QUESTIONS[:3], ["auto"], progress=lines.append)
+        self.assertEqual(len(lines), 6)                               # (single:a + auto) x 3 questions
+        self.assertTrue(lines[0].startswith("[1/2] single:a: 1/3 right"))
+        self.assertTrue(lines[-1].startswith("[2/2] auto: 3/3 wrong"))
+        self.assertFalse(any("What is" in x or "ANSWER" in x for x in lines))
+
+    async def test_progress_is_optional(self):
+        await ev.evaluate({"a": FakeProvider("a")}, QUESTIONS[:1], [])
+
+
 class RouteSuggestionTests(unittest.IsolatedAsyncioTestCase):
     def report(self, a_ok, b_ok, category="code", n=6):
         def rows(ok):

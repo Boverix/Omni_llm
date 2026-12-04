@@ -156,15 +156,21 @@ def _diagnostics(rows: list[dict]) -> dict:
 
 async def evaluate(providers: dict[str, Provider], questions: list[dict], modes: list[str], delay: float = 0.0,
                    max_tokens: int = 512, repeat: int = 1, grow: bool = False, max_providers: int | None = None,
-                   save_answers: bool = False) -> dict:
+                   save_answers: bool = False, progress=None) -> dict:
     """Run every configuration over every question (`repeat` times: model answers vary between runs even at temperature 0)."""
     report = {}
-    for cfg in configurations(providers, modes, max_providers):
+    cfgs = configurations(providers, modes, max_providers)
+    total = len(questions) * repeat
+    for ci, cfg in enumerate(cfgs, 1):
         rows = []
         for rep in range(repeat):
             for q in questions:  # sequential: be gentle with free-tier rate limits
                 qq = {**q, "id": f"{q['id']}#{rep + 1}"} if repeat > 1 else q
                 rows.append(await _run_one(cfg, qq, providers, max_tokens, grow, save_answers))
+                if progress:   # one short line per question: where we are, never any question or answer text
+                    r = rows[-1]
+                    progress(f"[{ci}/{len(cfgs)}] {cfg['name']}: {len(rows)}/{total} "
+                             f"{'right' if r['correct'] else 'wrong' if r['answered'] else 'no answer'} ({r['latency_s']}s, {r['calls']} calls)")
                 if delay:
                     await asyncio.sleep(delay)
         report[cfg["name"]] = _summarize(rows)
@@ -621,7 +627,8 @@ def _run(a: argparse.Namespace, providers: dict[str, Provider]) -> int:
     pkg_logger.setLevel(logging.ERROR)    # one warning per failed attempt would bury the table; the report counts them instead
     try:
         report = asyncio.run(evaluate(providers, questions, modes, a.delay, a.max_tokens, a.repeat, grow=not a.no_grow,
-                                      max_providers=a.max_providers, save_answers=a.save_answers))
+                                      max_providers=a.max_providers, save_answers=a.save_answers,
+                                      progress=lambda line: print(line, file=sys.stderr, flush=True)))
     finally:
         pkg_logger.setLevel(old_level)
     a.out.write_text(json.dumps(report, indent=1))
