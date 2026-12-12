@@ -58,7 +58,8 @@ class ResponseCache:
         """Hash of everything that can change the answer (after secrets were masked, so the key never encodes them)."""
         canon = {"m": [[m.role, m.content] for m in req.to_messages()], "mode": req.mode, "prov": req.providers,
                  "t": req.temperature, "mt": req.max_tokens, "priv": req.privacy, "mp": req.max_providers,
-                 "r": req.rounds, "mc": req.max_calls, "rw": req.revise_when, "js": req.judge_style, "g": req.grow}
+                 "r": req.rounds, "mc": req.max_calls, "rw": req.revise_when, "js": req.judge_style, "g": req.grow,
+                 "mh": req.max_history_tokens, "ho": req.history_overflow}
         return hashlib.sha256(json.dumps(canon, sort_keys=True).encode()).hexdigest()
 
     @staticmethod

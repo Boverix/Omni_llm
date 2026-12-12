@@ -8,6 +8,7 @@ import threading
 from collections import deque
 
 from mie.calls import Budget, _call, _call_grow, _fan_out, judge_results, total_tokens
+from mie.history import fit_history
 from mie.providers.base import Provider
 from mie.routing import classify, headroom, rank
 from mie.schemas import ChatRequest, ChatResponse, ProviderResult
@@ -67,6 +68,19 @@ def _auto_wanted(req: ChatRequest, routing) -> tuple[str, str]:
 async def run_chat(
     req: ChatRequest, providers: dict[str, Provider], timeout: float = 45.0, rng: random.Random | None = None,
 ) -> ChatResponse:
+    """One chat. With `max_history_tokens` the conversation is first fitted to the budget (a summary call, if asked for,
+    is counted in `calls` and `tokens` and reported in `routing["history"]`)."""
+    req, note, extra_calls, extra_tokens = await fit_history(req, providers, timeout)
+    resp = await _route_and_run(req, providers, timeout, rng)
+    if note:
+        resp.routing = {**(resp.routing or {}), "history": note}
+    resp.calls += extra_calls
+    resp.tokens += extra_tokens
+    return resp
+
+
+async def _route_and_run(req: ChatRequest, providers: dict[str, Provider], timeout: float, rng: random.Random | None
+                         ) -> ChatResponse:
     routing = rank(classify(req), providers, req)
     usable = routing.ranked
     mode = req.mode

@@ -7,6 +7,7 @@ from typing import Any
 MODES = ("single", "multi", "consensus", "auto", "debate", "verify", "agents")
 PRIVACY = ("any", "no-training")
 REVISE_WHEN = ("any", "agreement", "tool")   # when verify/agents may overrule a draft: see workflows._revision_allowed
+HISTORY_OVERFLOW = ("trim", "summarize")   # what happens to turns beyond max_history_tokens (see mie/history.py)
 JUDGE_STYLES = ("select", "synthesize")   # consensus/debate judge: pick and consolidate, or write a fresh synthesis (see consensus.SYNTHESIS_RULE)
 ROLES = ("system", "user", "assistant")
 
@@ -74,6 +75,8 @@ class ChatRequest:
     grow: bool = False   # retry once with more tokens when a reasoning model runs out before answering
     judge_style: str = "select"   # consensus/debate: "synthesize" asks the judge to rework the answers instead of choosing one
     revise_when: str = "any"   # verify/agents: "any" reason, "agreement" of two reviewers (or the calculator), or only "tool" evidence
+    max_history_tokens: int | None = None   # opt-in: keep the conversation within this many (estimated) tokens
+    history_overflow: str = "trim"   # with max_history_tokens: "trim" the oldest turns, or "summarize" them in one extra call
 
     @classmethod
     def from_json(cls, data: Any) -> "ChatRequest":
@@ -102,6 +105,9 @@ class ChatRequest:
         style = data.get("judge_style", "select")
         if style not in JUDGE_STYLES:
             raise ValidationError(f"'judge_style' must be one of {JUDGE_STYLES}")
+        overflow = data.get("history_overflow", "trim")
+        if overflow not in HISTORY_OVERFLOW:
+            raise ValidationError(f"'history_overflow' must be one of {HISTORY_OVERFLOW}")
         allow, grow = data.get("allow_sensitive", False), data.get("grow_on_truncation", False)
         if not isinstance(allow, bool):
             raise ValidationError("'allow_sensitive' must be true or false")
@@ -110,7 +116,8 @@ class ChatRequest:
         return cls(prompt, messages, system, mode, providers, float(temperature),
                    _integer(data, "max_tokens", 1024, 1, 16_384), privacy,
                    _integer(data, "max_providers", None, 1, 6), _integer(data, "rounds", 2, 1, 3),
-                   _integer(data, "max_calls", 12, 2, 20), allow, grow, style, revise)
+                   _integer(data, "max_calls", 12, 2, 20), allow, grow, style, revise,
+                   _integer(data, "max_history_tokens", None, 256, 200_000), overflow)
 
     def to_messages(self) -> list[Message]:
         out: list[Message] = []
