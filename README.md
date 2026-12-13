@@ -52,6 +52,13 @@ Find valid model ids for your key: `GET /api/providers/<name>/models`. A provide
   `auto` skip consensus when the best provider wins at least 75% of its comparisons on that kind of task (`MIE_AUTO_TRUST`).
   `MIE_PREFER` still wins, and `routing` explains every adjustment. Outcomes are recorded even while the switch is off.
   `python -m mie.learn` shows what has been learned and `python -m mie.learn --reset` forgets it.
+- **Agreement is not correctness.** Every answer comes with an `assurance` block of separate measurements that are never merged
+  into one score: `correctness` (only what independent, deterministic checks confirmed or refuted: arithmetic written in the
+  answer, weekday and day-count claims, JSON validity and a `json_schema` you supply, Python syntax of code blocks, which is
+  parsed and never run), `agreement` (word overlap between the answers), `evidence` and `consistency` (what the consensus
+  judge found). With no check applicable the status is `unverified`, however many models agree. `python -m mie.evaluate`
+  reports how often answers were right by how much the models agreed. Not checked: running code or tests, citations and URLs,
+  databases and files.
 - Per-provider health: circuit breaker, `Retry-After` cooldowns, local RPM guard, one bounded retry.
 - **Local models** (Ollama, LM Studio, llama.cpp): set `<NAME>_MODEL`, no key needed. They count as `no-training`
   providers, so `privacy: "no-training"` requests can use them; slower models get a 180 s default timeout.
@@ -212,7 +219,7 @@ results: treat differences of a few points as noise.
 - `POST /api/chat/stream`: same body, answered as server-sent events (see above)
 - `POST /api/chat` with `{prompt | messages, system?, mode: "single"|"multi"|"consensus"|"auto"|"verify"|"agents"|"debate",
   providers?, privacy?: "any"|"no-training", max_providers?, rounds? (1-3), max_calls? (2-20), temperature?, max_tokens?}`.
-  `grow_on_truncation: true` retries once with double the tokens when a model runs out before answering. `revise_when: "any"|"agreement"|"tool"` controls when verify/agents may overrule a draft. `judge_style: "select"|"synthesize"` makes the consensus/debate judge choose among the answers or rework them. `max_history_tokens` (256-200000) keeps a long `messages` history within an estimated token budget: the oldest turns go first, system messages and the last message always stay, and `history_overflow: "trim"` (default) drops them while `"summarize"` replaces them with a short summary written by one extra provider call (counted in `calls` and `tokens`; if it fails the history is trimmed). What happened is reported in `routing.history`. Provider names are the configured ones, including tier instances such as `groq:strong`.
+  `grow_on_truncation: true` retries once with double the tokens when a model runs out before answering. `revise_when: "any"|"agreement"|"tool"` controls when verify/agents may overrule a draft. `judge_style: "select"|"synthesize"` makes the consensus/debate judge choose among the answers or rework them. `json_schema` (an object, a documented subset of JSON Schema: type, required, properties, additionalProperties, items, enum, const, minimum, maximum, minLength, maxLength, minItems, maxItems) makes the answer's JSON part of the `assurance` checks. `max_history_tokens` (256-200000) keeps a long `messages` history within an estimated token budget: the oldest turns go first, system messages and the last message always stay, and `history_overflow: "trim"` (default) drops them while `"summarize"` replaces them with a short summary written by one extra provider call (counted in `calls` and `tokens`; if it fails the history is trimmed). What happened is reported in `routing.history`. Provider names are the configured ones, including tier instances such as `groq:strong`.
   Response: `answer`, `results[]`, `routing`, `consensus` and `workflow` (stages, budget, warnings; when applicable), `calls`, `skipped`.
 
 If `APP_TOKEN` is set, send `Authorization: Bearer <token>`.

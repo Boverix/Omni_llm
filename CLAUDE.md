@@ -40,6 +40,10 @@
 - Routing adjustments from learned data (outcomes in `mie/learning.py`, reported headroom) are bounded and must stay far below
   `PREFER_BONUS`. Outcomes are relative (against the other providers), fade with age, and the judge's own answer is never rated by
   itself. Outage kinds (429, auth) are not outcomes of a task. `outcomes` holds names and numbers only (the sentinel scan covers it).
+- Independent checks (`mie/verifiers.py`) never execute, import or evaluate model output (`ast.parse` only; arithmetic through `tools.safe_eval`)
+  and never fetch anything. A verifier is linear-time, bounded, skips what is ambiguous instead of guessing, and reports `weak` for
+  results that prove little (a parsing code block). `assurance` keeps agreement, correctness, evidence and consistency apart; with
+  no applicable check the status is `unverified`, never `verified`.
 - Tier instances are named `<name>:<tier>`; anything that derives an env-var name from a provider name must use `Provider.env_name`
   / `model_setting`, not `name.upper()`.
 - Not supported, open ideas: token-by-token streaming (needs provider SSE in the adapter), provider-native JSON mode

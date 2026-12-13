@@ -33,6 +33,8 @@ def summarize(resp: ChatResponse, cache_state: str | None = None) -> dict:
         meta.update(workflow=w.get("name"), revised=bool(w.get("revised")), converged=bool(w.get("converged")),
                     rounds_run=w.get("rounds_run"), warnings=len(w.get("warnings", [])),
                     tool_mismatches=sum(1 for t in w.get("tool_checks", []) if t.get("match") is False))
+    if resp.assurance:
+        meta["verification"] = resp.assurance["correctness"]["status"]
     if c:
         meta.update(consensus_method=c.get("method"), judge_is_participant=c.get("judge_is_participant"))
     return meta

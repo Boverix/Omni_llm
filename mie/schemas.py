@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from mie.verifiers import schema_problem
+
 MODES = ("single", "multi", "consensus", "auto", "debate", "verify", "agents")
 PRIVACY = ("any", "no-training")
 REVISE_WHEN = ("any", "agreement", "tool")   # when verify/agents may overrule a draft: see workflows._revision_allowed
@@ -77,6 +79,7 @@ class ChatRequest:
     revise_when: str = "any"   # verify/agents: "any" reason, "agreement" of two reviewers (or the calculator), or only "tool" evidence
     max_history_tokens: int | None = None   # opt-in: keep the conversation within this many (estimated) tokens
     history_overflow: str = "trim"   # with max_history_tokens: "trim" the oldest turns, or "summarize" them in one extra call
+    json_schema: dict | None = None   # optional: a JSON Schema subset the answer's JSON is checked against (mie/verifiers.py)
 
     @classmethod
     def from_json(cls, data: Any) -> "ChatRequest":
@@ -108,6 +111,9 @@ class ChatRequest:
         overflow = data.get("history_overflow", "trim")
         if overflow not in HISTORY_OVERFLOW:
             raise ValidationError(f"'history_overflow' must be one of {HISTORY_OVERFLOW}")
+        schema = data.get("json_schema")
+        if schema is not None and (problem := schema_problem(schema)):
+            raise ValidationError(f"'json_schema' {problem}")
         allow, grow = data.get("allow_sensitive", False), data.get("grow_on_truncation", False)
         if not isinstance(allow, bool):
             raise ValidationError("'allow_sensitive' must be true or false")
@@ -117,7 +123,7 @@ class ChatRequest:
                    _integer(data, "max_tokens", 1024, 1, 16_384), privacy,
                    _integer(data, "max_providers", None, 1, 6), _integer(data, "rounds", 2, 1, 3),
                    _integer(data, "max_calls", 12, 2, 20), allow, grow, style, revise,
-                   _integer(data, "max_history_tokens", None, 256, 200_000), overflow)
+                   _integer(data, "max_history_tokens", None, 256, 200_000), overflow, schema)
 
     def to_messages(self) -> list[Message]:
         out: list[Message] = []
@@ -156,6 +162,7 @@ class ChatResponse:
     workflow: dict | None = None
     calls: int = 0  # provider calls made, judge included
     tokens: int = 0  # total tokens the providers reported for those calls
+    assurance: dict | None = None  # separate measurements of the answer: agreement, independent checks, evidence, consistency
 
     def to_dict(self) -> dict:
         return asdict(self)

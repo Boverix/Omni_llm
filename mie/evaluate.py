@@ -68,6 +68,7 @@ async def _run_one(cfg: dict, q: dict, providers: dict[str, Provider], max_token
             "latency_s": round(time.monotonic() - start, 2), "answer": extract_answer(resp.answer)[:120],
             # what actually happened inside the mode, so a result can be interpreted:
             "method": c.get("method"), "judge": c.get("judge"), "judge_participant": c.get("judge_is_participant"),
+            "agreement": c.get("agreement"),
             "drafter": stages[0].get("provider") if draft else None,
             "draft": extract_answer(draft)[:120] if draft else None,
             "draft_correct": is_correct(draft, q["expect"]) if draft else None,       # was the draft right BEFORE review?
@@ -127,6 +128,9 @@ def estimate_calls(cfgs: list[dict], n_providers: int, n_questions: int) -> int:
     return per * n_questions
 
 
+AGREEMENT_BUCKETS = ("high (>=0.6)", 0.6), ("middle (0.3-0.6)", 0.3), ("low (<0.3)", 0.0)   # word overlap between the answers
+
+
 def _diagnostics(rows: list[dict]) -> dict:
     """Counts of what happened inside each run. Tolerates rows from older reports that lack the newer fields."""
     n = len(rows)
@@ -144,7 +148,14 @@ def _diagnostics(rows: list[dict]) -> dict:
               "blocked": sum(bool(r.get("revision_blocked")) for r in with_draft), **split(revised),
               "on_tool": split([r for r in revised if "tool" in r.get("revision_sources", [])]),
               "on_opinion": split([r for r in revised if "tool" not in r.get("revision_sources", [])])}
-    return {"review": review, "unanswered": sum(not r.get("answered", True) for r in rows),
+    calibration = {name: [0, 0] for name, _ in AGREEMENT_BUCKETS}
+    for r in rows:
+        if isinstance(r.get("agreement"), (int, float)):
+            cell = calibration[next(name for name, floor in AGREEMENT_BUCKETS if r["agreement"] >= floor)]
+            cell[0] += 1
+            cell[1] += bool(r["correct"])
+    return {"calibration": {k: {"n": v[0], "correct": v[1]} for k, v in calibration.items() if v[0]},
+            "review": review, "unanswered": sum(not r.get("answered", True) for r in rows),
             "unanswered_truncated": sum(bool(r.get("unanswered_truncated")) for r in rows),
             "judged": count("method", "judge"), "heuristic_fallbacks": count("method", "heuristic"),
             "single_response": count("method", "single-response"), "no_responders": count("method", "none"),
@@ -362,6 +373,9 @@ def _diagnostic_lines(report: dict) -> list[str]:
                         f"(net {rv['fixed'] - rv['broke']:+d}); on calculator evidence revised {t['revised']} (fixed {t['fixed']}, broke {t['broke']}); "
                         f"on reviewer opinion only revised {o['revised']} (fixed {o['fixed']}, broke {o['broke']})"
                         + (f"; policy blocked {rv['blocked']}" if rv["blocked"] else ""))
+        if d.get("calibration"):
+            bits.append("answers right by how much the models agreed: " + ", ".join(
+                f"{k} {v['correct']}/{v['n']}" for k, v in d["calibration"].items()) + " (if the groups are about equally right, agreement tells you nothing)")
         if d["truncated_calls"] or d["failed_calls"]:
             bits.append(f"{d['failed_calls']} failed calls ({d['truncated_calls']} out of tokens)")
         bits.append(f"{d['tokens_per_question']} tokens/question")

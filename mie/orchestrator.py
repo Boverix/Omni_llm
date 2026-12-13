@@ -8,6 +8,7 @@ import threading
 from collections import deque
 
 from mie.calls import Budget, _call, _call_grow, _fan_out, judge_results, total_tokens
+from mie.assurance import build as build_assurance
 from mie.history import fit_history
 from mie.providers.base import Provider
 from mie.learning import estimate
@@ -81,6 +82,10 @@ async def run_chat(
     is counted in `calls` and `tokens` and reported in `routing["history"]`)."""
     req, note, extra_calls, extra_tokens = await fit_history(req, providers, timeout)
     resp = await _route_and_run(req, providers, timeout, rng)
+    try:
+        resp.assurance = build_assurance(req, resp)       # deterministic, no provider calls; it must never break an answer
+    except Exception:
+        log.exception("assurance failed")
     if note:
         resp.routing = {**(resp.routing or {}), "history": note}
     resp.calls += extra_calls

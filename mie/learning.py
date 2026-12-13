@@ -47,6 +47,8 @@ def outcomes_of(resp: ChatResponse) -> list[tuple[str, str, str, int]]:
         decided = c.get("judge")
         out += [(a["provider"], JUDGE_KIND, "answered", int(a["provider"] == decided))
                 for a in c.get("judge_attempts") or [] if isinstance(a.get("provider"), str)]
+    for provider, counts in (resp.assurance or {}).get("per_answer", {}).items():   # independent checks of each competing answer
+        out += [(provider, k, "tool", int(counts["refuted"] == 0)) for k in kinds]
     w = resp.workflow
     if w and w.get("tool_checks"):
         verdicts = [t.get("match") for t in w["tool_checks"] if t.get("match") is not None]
