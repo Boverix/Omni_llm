@@ -14,6 +14,7 @@ async function loadProviders(){
 }
 $("token").onchange=loadProviders;
 function showResult(d){
+  if(d.conversation&&$("convo").checked)convoId=d.conversation.id;
   $("status").textContent="Attempted: "+d.attempted.join(", ")+(Object.keys(d.skipped).length?" | skipped: "+Object.entries(d.skipped).map(([k,v])=>k+" ("+v+")").join(", "):"")+(d.cache?" | cache: "+d.cache:"");
   renderFinal(d);
   d.results.forEach(x=>{const c=document.createElement("div");c.className="card"+(x.ok?"":" err");
@@ -22,8 +23,26 @@ function showResult(d){
 }
 function showError(d){$("status").textContent="Error: "+(typeof d.detail==="string"?d.detail:JSON.stringify(d.detail))+(d.findings?" ["+d.findings.map(f=>f.kind+" in "+f.where).join(", ")+"]":"")}
 // Server-sent events: read the response body as it arrives and handle each "event:/data:" block.
+let ctl=null,runId=null,convoId=null;
+// Live text: one card per provider and role, filled with textContent (never innerHTML) as tokens arrive.
+const live={};
+function liveCard(d){
+  const k=d.provider+"/"+d.role;
+  if(!live[k]){const c=document.createElement("div");c.className="card live";const b=document.createElement("b");b.textContent=d.provider;
+    const m=document.createElement("span");m.className="meta";m.textContent=" "+d.role+" (live)";const p=document.createElement("pre");
+    c.append(b,m,p);$("out").append(c);live[k]=p}
+  return live[k];
+}
+async function stopRun(){
+  if(ctl)ctl.abort();
+  if(runId)fetch("/api/chat/cancel",{method:"POST",headers:hdr(),body:JSON.stringify({request_id:runId})}).catch(()=>{});
+}
+$("stop").onclick=stopRun;
+$("convo").onchange=()=>{$("newconvo").hidden=!$("convo").checked;if(!$("convo").checked)convoId=null};
+$("newconvo").onclick=()=>{convoId=null;$("out").innerHTML="";$("final").innerHTML="";$("status").textContent="New conversation."};
 async function streamChat(body){
-  const r=await fetch("/api/chat/stream",{method:"POST",headers:hdr(),body:JSON.stringify(body)});
+  ctl=new AbortController();for(const k in live)delete live[k];
+  const r=await fetch("/api/chat/stream",{method:"POST",headers:hdr(),body:JSON.stringify(body),signal:ctl.signal});
   if(!r.ok){showError(await r.json());return}
   const reader=r.body.getReader(),dec=new TextDecoder();let buf="",answered=0,failed=0;
   for(;;){
@@ -32,15 +51,22 @@ async function streamChat(body){
     let i;while((i=buf.indexOf("\n\n"))>=0){
       const block=buf.slice(0,i);buf=buf.slice(i+2);
       const ev=(/^event: (.*)$/m.exec(block)||[])[1],data=JSON.parse((/^data: (.*)$/m.exec(block)||[])[1]||"{}");
-      if(ev==="call"){data.ok?answered++:failed++;$("status").textContent=`Working... ${answered} answered${failed?", "+failed+" failed":""} (last: ${data.provider}, ${data.latency_ms} ms${data.ok?"":", "+data.error_kind})`}
-      else if(ev==="done")showResult(data);
+      if(ev==="start")runId=data.request_id;
+      else if(ev==="token")liveCard(data).textContent+=data.text;
+      else if(ev==="status"&&data.state==="restarted"&&live[data.provider+"/"+data.role])live[data.provider+"/"+data.role].textContent="";
+      else if(ev==="stage"&&data.ok)$("status").textContent=`Stage ${data.agent}${data.round!=null?" r"+data.round:""} done (${data.provider})`;
+      else if(ev==="call"){data.ok?answered++:failed++;$("status").textContent=`Working… ${answered} answered${failed?", "+failed+" failed":""} (last: ${data.provider}, ${data.latency_ms} ms${data.ok?"":", "+data.error_kind})`}
+      else if(ev==="done"){for(const k in live)live[k].parentNode.remove();showResult(data)}
     }
   }
 }
+$("prompt").addEventListener("keydown",e=>{if(e.key==="Enter"&&(e.ctrlKey||e.metaKey)&&!$("send").disabled){e.preventDefault();$("send").click()}});
 $("send").onclick=async()=>{
   const prompt=$("prompt").value.trim();if(!prompt)return;
-  $("send").disabled=true;$("status").textContent="Working...";$("out").innerHTML="";$("final").innerHTML="";
+  $("send").disabled=true;$("send").setAttribute("aria-busy","true");$("stop").hidden=false;runId=null;$("status").textContent="Working…";$("out").innerHTML="";$("final").innerHTML="";
   const body={prompt,mode:$("mode").value,privacy:$("privacy").value,allow_sensitive:$("allowsens").checked,revise_when:$("revise").value,temperature:$("det").checked?0:undefined,providers:selected.size===allCount?undefined:[...selected]};
+  if($("live").checked&&$("tokens").checked)body.stream_tokens=true;
+  if($("convo").checked)body.conversation_id=convoId||"new";
   try{
     if($("live").checked){await streamChat(body)}
     else{
@@ -49,7 +75,7 @@ $("send").onclick=async()=>{
       if(!r.ok){showError(d);return}
       showResult(d);
     }
-  }catch(e){$("status").textContent="Error: "+e}finally{$("send").disabled=false;loadProviders()}
+  }catch(e){$("status").textContent=e&&e.name==="AbortError"?"Stopped.":"Error: "+e}finally{$("send").disabled=false;$("send").removeAttribute("aria-busy");$("stop").hidden=true;ctl=null;runId=null;loadProviders()}
 };
 const li=a=>a&&a.length?"<ul>"+a.map(x=>"<li>"+esc(x)+"</li>").join("")+"</ul>":"<span class=meta> none</span>";
 function renderWorkflow(w){

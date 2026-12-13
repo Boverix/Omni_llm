@@ -15,6 +15,7 @@ from mie.learning import JUDGE_KIND, bias
 from mie.providers.base import Provider, ProviderError
 from mie.retry import backoff_delay
 from mie.schemas import ChatRequest, ProviderResult
+from mie.streaming import CANCEL, WANT_TOKENS, emit
 
 log = logging.getLogger("mie.calls")
 RETRYABLE = {"timeout", "network", "server", "overloaded"}
@@ -64,15 +65,16 @@ def total_tokens(results) -> int:
     return sum(int((getattr(r, "usage", None) or {}).get("total_tokens") or 0) for r in results)
 
 
-async def _call_grow(p: Provider, req: ChatRequest, timeout: float, budget: "Budget | None" = None) -> ProviderResult:
+async def _call_grow(p: Provider, req: ChatRequest, timeout: float, budget: "Budget | None" = None,
+                     role: str | None = None) -> ProviderResult:
     """_call, plus one retry with a doubled token budget when the model ran out of tokens before answering.
 
     Reasoning models spend max_tokens on hidden thinking; for calls we size ourselves (judge, reviewers) a too-small budget
     must not silently turn into a failed review. The retry is a real call: it is charged to the budget and counted in quotas.
     """
-    res = await _call(p, req, timeout, budget=budget)
+    res = await _call(p, req, timeout, budget=budget, role=role)
     if res.error_kind == "truncated" and req.max_tokens < GROW_CAP:
-        res = await _call(p, dataclasses.replace(req, max_tokens=min(GROW_CAP, req.max_tokens * 2)), timeout, budget=budget)
+        res = await _call(p, dataclasses.replace(req, max_tokens=min(GROW_CAP, req.max_tokens * 2)), timeout, budget=budget, role=role)
     return res
 
 
@@ -110,23 +112,45 @@ class Budget:
 
 
 async def _call(
-    p: Provider, req: ChatRequest, timeout: float, retries: int = 1, budget: "Budget | None" = None
+    p: Provider, req: ChatRequest, timeout: float, retries: int = 1, budget: "Budget | None" = None,
+    role: str | None = None,
 ) -> ProviderResult:
     """Call one provider with bounded retries; always returns a result, never raises.
 
-    Every attempt (retries included) is charged to `budget` when one is given."""
+    Every attempt (retries included) is charged to `budget` when one is given.
+
+    On a streamed request (see mie/streaming.py) a `status` event marks the start of each attempt. `role` names what the call
+    is for ("answer", "reasoning", ...); when the request also asked for tokens, a call with a role is made in streaming mode
+    and each piece of its text is sent as a `token` event. Calls without a role (judge, reviewers: JSON for machines) never
+    stream tokens. A cancelled request makes no further attempts and costs nothing."""
     messages = req.to_messages()
     last: ProviderError | None = None
+    cancel = CANCEL.get()
+    live = role is not None and WANT_TOKENS.get() and getattr(p, "supports_stream", False)
     for attempt in range(retries + 1):
+        if cancel is not None and cancel.is_set():
+            emit("status", {"provider": p.name, "role": role, "state": "cancelled"})
+            return ProviderResult(p.name, p.model, False, error="cancelled by the client", error_kind="cancelled")
         if budget is not None and not budget.take():
             if last is not None:
                 break
             return ProviderResult(p.name, p.model, False, error="call budget exhausted", error_kind="budget")
         p.health.record_attempt()
         start = time.monotonic()
+        emit("status", {"provider": p.name, "role": role, "state": "restarted" if attempt else "started"})
+        extra = {}
+        if live:
+            first = []
+
+            def on_delta(text: str, name=p.name) -> None:
+                if not first:
+                    first.append(1)
+                    emit("status", {"provider": name, "role": role, "state": "streaming"})
+                emit("token", {"provider": name, "role": role, "text": text})
+            extra = {"on_delta": on_delta, "cancel": cancel}
         try:
             res = await p.complete(messages, temperature=req.temperature, max_tokens=req.max_tokens,
-                                   timeout=p.timeout or timeout)
+                                   timeout=p.timeout or timeout, **extra)
             p.health.record_success(res.latency_ms)
             _emit(CallEvent(p.name, p.model, True, res.latency_ms, usage=dict(res.usage or {})))
             return res
@@ -135,6 +159,8 @@ async def _call(
             p.health.record_failure(e)
             _emit(CallEvent(p.name, p.model, False, int((time.monotonic() - start) * 1000), error_kind=e.kind))
             log.warning("provider=%s attempt=%d kind=%s", p.name, attempt + 1, e.kind)
+            if e.kind == "cancelled":
+                emit("status", {"provider": p.name, "role": role, "state": "cancelled"})
             if attempt == retries or e.kind not in RETRYABLE or p.health.unavailable_reason():
                 break  # out of attempts, not worth retrying, or the provider asked us to stay away
             delay = backoff_delay(attempt + 1, e.retry_after)
@@ -146,10 +172,11 @@ async def _call(
 
 
 async def _fan_out(
-    ps: list[Provider], req: ChatRequest, timeout: float, budget: "Budget | None" = None, grow: bool = False
+    ps: list[Provider], req: ChatRequest, timeout: float, budget: "Budget | None" = None, grow: bool = False,
+    role: str | None = "answer",
 ) -> list[ProviderResult]:
     call = _call_grow if grow else _call
-    return list(await asyncio.gather(*(call(p, req, timeout, budget=budget) for p in ps)))
+    return list(await asyncio.gather(*(call(p, req, timeout, budget=budget, role=role) for p in ps)))
 
 
 async def judge_results(

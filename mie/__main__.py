@@ -9,6 +9,7 @@ from mie.providers.registry import build_providers
 from mie.security import from_env, startup_problems
 from mie.server import Server
 from mie.cache import from_env as cache_from_env
+from mie.conversations import from_env as conversations_from_env
 from mie.recording import db_path, open_telemetry
 
 
@@ -48,7 +49,8 @@ def main() -> int:
           f"{'; retention ' + days + ' days' if days.isdigit() else ''}")
     print(f"MIE listening on http://{host}:{port}  providers: {', '.join(providers) or 'none (see .env.example)'}")
     try:
-        server = Server((host, port), providers, token, telemetry, from_env(dict(os.environ)), cache)
+        server = Server((host, port), providers, token, telemetry, from_env(dict(os.environ)), cache,
+                        conversations_from_env(dict(os.environ), telemetry.store))
     except OSError as e:
         print(f"ERROR: cannot listen on {host}:{port}: {e.strerror or e}. Is another copy running? Change PORT.", file=sys.stderr)
         return 2

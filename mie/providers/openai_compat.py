@@ -6,6 +6,7 @@ Redirects are refused: following one could forward the Authorization header else
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import re
 import socket
@@ -17,6 +18,7 @@ from mie.providers.base import Provider, ProviderError, ProviderHealth
 from mie.ratelimit import parse_limits
 from mie.retry import retry_after_seconds
 from mie.schemas import Message, ProviderResult
+from mie.streaming import MAX_LINE, read_chunk, sse_data
 
 
 MAX_BODY_BYTES = 2_000_000    # a provider reply larger than this is refused, not buffered
@@ -30,6 +32,19 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 _OPENER = urllib.request.build_opener(_NoRedirect)
 Transport = "Callable[[urllib.request.Request, float], tuple[int, dict, bytes]]"
+
+
+def _transport_error(e: Exception, timeout: float) -> ProviderError | None:
+    """Map a transport problem to a ProviderError (None when `e` is not one)."""
+    if isinstance(e, (TimeoutError, socket.timeout)):
+        return ProviderError("timeout", f"timed out after {timeout}s")
+    if isinstance(e, urllib.error.URLError):
+        if isinstance(e.reason, (TimeoutError, socket.timeout)):
+            return ProviderError("timeout", f"timed out after {timeout}s")
+        return ProviderError("network", type(e.reason).__name__)
+    if isinstance(e, OSError):
+        return ProviderError("network", type(e).__name__)
+    return None
 
 
 def _urllib_transport(req: urllib.request.Request, timeout: float) -> tuple[int, dict, bytes]:
@@ -46,14 +61,70 @@ def _urllib_transport(req: urllib.request.Request, timeout: float) -> tuple[int,
         except Exception:
             body = b""
         return e.code, {k.lower(): v for k, v in e.headers.items()}, body
-    except (TimeoutError, socket.timeout) as e:
-        raise ProviderError("timeout", f"timed out after {timeout}s") from e
-    except urllib.error.URLError as e:
-        if isinstance(e.reason, (TimeoutError, socket.timeout)):
-            raise ProviderError("timeout", f"timed out after {timeout}s") from e
-        raise ProviderError("network", type(e.reason).__name__) from e
-    except OSError as e:
-        raise ProviderError("network", type(e).__name__) from e
+    except ProviderError:
+        raise
+    except Exception as e:
+        err = _transport_error(e, timeout)
+        if err is None:
+            raise
+        raise err from e
+
+
+STREAM_TOTAL_FACTOR = 4   # a stream may run this many times the per-read timeout before it is cut off
+
+
+def _urllib_stream(req: urllib.request.Request, timeout: float, on_line, cancel=None) -> tuple[int, dict, bytes | None]:
+    """Perform a streaming request, calling `on_line(bytes)` for every line of an event stream (it returns False to stop).
+
+    Returns (status, headers, None) after a stream, or (status, headers, body) when the provider answered with an error or
+    ignored the streaming request and sent one ordinary reply. Cancelling closes the connection, which unblocks the read."""
+    deadline = time.monotonic() + STREAM_TOTAL_FACTOR * timeout
+    try:
+        r = _OPENER.open(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read(100_000)
+        except Exception:
+            body = b""
+        return e.code, {k.lower(): v for k, v in e.headers.items()}, body
+    except Exception as e:
+        if cancel is not None and cancel.is_set():
+            raise ProviderError("cancelled", "cancelled by the client") from e
+        err = _transport_error(e, timeout)
+        if err is None:
+            raise
+        raise err from e
+    with r:
+        headers = {k.lower(): v for k, v in r.headers.items()}
+        if r.status != 200 or "event-stream" not in headers.get("content-type", ""):
+            return r.status, headers, r.read(MAX_BODY_BYTES + 1)[:MAX_BODY_BYTES]
+        withdraw = cancel.on_cancel(r.close) if cancel is not None else (lambda: None)
+        total = 0
+        try:
+            while True:
+                line = r.readline(MAX_LINE + 1)
+                if not line:
+                    break
+                if len(line) > MAX_LINE:
+                    raise ProviderError("server", "stream line too large")
+                total += len(line)
+                if total > MAX_BODY_BYTES:
+                    raise ProviderError("server", "provider reply too large")
+                if cancel is not None and cancel.is_set():
+                    raise ProviderError("cancelled", "cancelled by the client")
+                if time.monotonic() > deadline:
+                    raise ProviderError("timeout", f"stream still running after {STREAM_TOTAL_FACTOR * timeout:.0f}s")
+                if on_line(line.rstrip(b"\r\n")) is False:
+                    break
+        except ProviderError:
+            raise
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            if cancel is not None and cancel.is_set():
+                raise ProviderError("cancelled", "cancelled by the client") from e
+            raise (_transport_error(e, timeout) if isinstance(e, OSError) else None) or ProviderError("network", type(e).__name__) from e
+        finally:
+            withdraw()
+        return r.status, headers, None
 
 
 def _count(v) -> int | None:
@@ -109,12 +180,14 @@ def _error_from_response(status: int, headers: dict, body: bytes) -> ProviderErr
 
 
 class OpenAICompatProvider(Provider):
+    supports_stream = True
+
     def __init__(
         self, name: str, base_url: str, api_key: str, model: str, *,
         privacy: str = "unknown", rpm_limit: int | None = None,
         rpd_limit: int | None = None, tpd_limit: int | None = None,
         tags: frozenset = frozenset(), context_tokens: int | None = None, timeout: float | None = None,
-        health: ProviderHealth | None = None, transport=_urllib_transport,
+        health: ProviderHealth | None = None, transport=_urllib_transport, stream_transport=_urllib_stream,
     ):
         self.name = name
         self.base_url = base_url.rstrip("/")
@@ -126,6 +199,7 @@ class OpenAICompatProvider(Provider):
         self.context_tokens = context_tokens
         self.health = health or ProviderHealth(rpm_limit=rpm_limit, rpd_limit=rpd_limit, tpd_limit=tpd_limit)
         self._transport = transport
+        self._stream_transport = stream_transport
 
     def __repr__(self) -> str:  # keep the key out of tracebacks and logs
         return f"<OpenAICompatProvider {self.name} model={self.model}>"
@@ -143,22 +217,33 @@ class OpenAICompatProvider(Provider):
             },
         )
 
-    async def complete(self, messages: list[Message], *, temperature, max_tokens, timeout) -> ProviderResult:
+    async def complete(self, messages: list[Message], *, temperature, max_tokens, timeout,
+                       on_delta=None, cancel=None) -> ProviderResult:
+        """One chat completion. With `on_delta` the provider is asked to stream and `on_delta(text)` is called (from a worker
+        thread) for every piece of the answer as it arrives; the result is the same complete answer either way."""
         payload = {
             "model": self.model,
             "messages": [m.to_dict() for m in messages],
             "temperature": temperature,
             "max_tokens": max_tokens,
-            "stream": False,
+            "stream": on_delta is not None,
         }
         start = time.monotonic()
+        if on_delta is not None:
+            return await self._complete_stream(payload, timeout, on_delta, cancel, start)
         status, headers, body = await asyncio.to_thread(
             self._transport, self._request("/chat/completions", payload), timeout
         )
+        return self._from_body(status, headers, body, start)
+
+    def _observe(self, headers: dict) -> None:
         try:
             self.health.observe_limits(parse_limits(headers))   # errors carry the most useful numbers (429)
         except Exception:    # headers are hostile input; they must never break a request
             pass
+
+    def _from_body(self, status: int, headers: dict, body: bytes, start: float) -> ProviderResult:
+        self._observe(headers)
         if status != 200:
             raise _error_from_response(status, headers, body)
         try:
@@ -167,25 +252,74 @@ class OpenAICompatProvider(Provider):
             message = choice["message"]
             text = message.get("content") or ""
             reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
+            usage = data.get("usage")
         except (ValueError, KeyError, IndexError, TypeError, AttributeError) as e:
             raise ProviderError("server", "malformed response body") from e
+        return self._result(text, reasoning, choice.get("finish_reason"), usage, start)
+
+    def _result(self, text, reasoning, finish, usage, start: float) -> ProviderResult:
         text = text[:MAX_REPLY_CHARS]
         if not text.strip():
-            finish = choice.get("finish_reason")
             if finish == "length" or (isinstance(reasoning, str) and reasoning.strip()):
                 # Reasoning ("thinking") models spend tokens on hidden reasoning first; with a small max_tokens nothing
                 # is left for the answer. That is a request-sizing problem, not a broken provider.
                 raise ProviderError("truncated", "no answer text: the model used its whole max_tokens budget before "
                                                  "answering (reasoning models think first); raise max_tokens or turn thinking off")
             raise ProviderError("server", "empty completion")
-        u = data.get("usage") or {}
+        u = usage or {}
         return ProviderResult(
             provider=self.name, model=self.model, ok=True, text=text,
             latency_ms=int((time.monotonic() - start) * 1000),
             usage={k: _count(u.get(k)) if isinstance(u, dict) else None
                    for k in ("prompt_tokens", "completion_tokens", "total_tokens")},
-            finish_reason=fr[:40] if isinstance(fr := choice.get("finish_reason"), str) else None,
+            finish_reason=finish[:40] if isinstance(finish, str) else None,
         )
+
+    async def _complete_stream(self, payload: dict, timeout: float, on_delta, cancel, start: float) -> ProviderResult:
+        parts: list[str] = []
+        state = {"chars": 0, "reasoning": False, "finish": None, "usage": None, "error": None}
+
+        def on_line(line: bytes):
+            data = sse_data(line)
+            if data is None:
+                return True
+            if data == "[DONE]":
+                return False
+            try:
+                chunk = read_chunk(data)
+            except (ValueError, RecursionError):
+                return True                     # a malformed line is skipped, not fatal
+            if "error" in chunk:
+                state["error"] = chunk["error"][:150]
+                return False
+            if chunk.get("reasoning"):
+                state["reasoning"] = True
+            state["finish"] = chunk.get("finish") or state["finish"]
+            state["usage"] = chunk.get("usage") or state["usage"]
+            piece = chunk.get("text")
+            if piece and state["chars"] < MAX_REPLY_CHARS:
+                piece = piece[:MAX_REPLY_CHARS - state["chars"]]
+                state["chars"] += len(piece)
+                parts.append(piece)
+                try:
+                    on_delta(piece)
+                except Exception:               # a failing listener must not break the call
+                    pass
+            return True
+
+        status, headers, body = await asyncio.to_thread(
+            self._stream_transport, self._request("/chat/completions", payload), timeout, on_line, cancel)
+        if body is not None:       # an error, or a provider that ignored "stream" and answered in one piece
+            result = self._from_body(status, headers, body, start)
+            try:
+                on_delta(result.text)
+            except Exception:
+                pass
+            return result
+        self._observe(headers)
+        if state["error"]:
+            raise ProviderError("server", f"error in the reply stream: {state['error']}")
+        return self._result("".join(parts), "x" if state["reasoning"] else "", state["finish"], state["usage"], start)
 
     async def list_models(self, timeout: float = 15.0) -> list[str]:
         status, headers, body = await asyncio.to_thread(

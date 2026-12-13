@@ -20,7 +20,7 @@ class ProviderError(Exception):
         self.retry_after = retry_after
 
 
-NO_PENALTY = {"bad_request", "context_exceeded", "too_large", "truncated"}
+NO_PENALTY = {"bad_request", "context_exceeded", "too_large", "truncated", "cancelled"}
 LONG_COOLDOWN = {"auth": 3600.0, "permission": 1800.0, "billing": 6 * 3600.0}
 MAX_LIMIT_BLOCK = 6 * 3600.0   # never stay away longer than this on the strength of a header alone
 LIMIT_FRESH = 60.0             # a reported count with no reset time is trusted for this long
@@ -173,7 +173,8 @@ class Provider(ABC):
     timeout: float | None = None   # per-provider call timeout override (slow local models)
     env_name: str | None = None        # the NAME in <NAME>_API_KEY / _BASE_URL (differs from `name` for tier instances)
     model_setting: str | None = None   # the setting that holds the model id, for messages (<NAME>_MODEL or <NAME>_MODEL_<TIER>)
-    skill_probe: Callable[[str], "tuple[float, int] | None"] | None = None   # task kind -> (mean judge score, n); set by Telemetry
+    skill_probe: Callable[[str], "dict | None"] | None = None   # task kind -> {"quality"|"reliability": (wins, outcomes)}; set by Telemetry
+    supports_stream = False        # True when complete() accepts on_delta/cancel and can deliver the answer piece by piece
     priority: int | None = None    # position in MIE_PREFER (0 = most preferred); None = not listed
     tags: frozenset = frozenset()  # e.g. code, reasoning, research, fast, strong, judge
     context_tokens: int | None = None

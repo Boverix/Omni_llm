@@ -67,7 +67,7 @@ Find valid model ids for your key: `GET /api/providers/<name>/models`. A provide
   who controls that host.
 - Web UI at `/`: side-by-side responses, final answer, contradictions, uncertainties, routing details.
 - Answer cache, live progress, persistence, daily quotas and a metrics dashboard (see below).
-  Not supported: token-by-token streaming (providers are called without streaming).
+  Token-by-token streaming is available on `/api/chat/stream` (see below).
 
 ### How consensus avoids the obvious traps
 - Agreement is **not** correctness: the reported agreement is lexical overlap, labelled as a diagnostic only.
@@ -147,8 +147,23 @@ can only lengthen a wait; if it asks for more than 10 s the request fails over i
   "delete everything" clears it. Responses carry `"cache": "hit" | "dedup" | "miss"`. In the web page tick *reproducible* to send
   temperature 0.
 - **Live progress** (`POST /api/chat/stream`, the *live progress* tick in the page): server-sent events `start`, one `call` per
-  provider attempt (provider, outcome, milliseconds, never answer text), then `done` with the same body as `/api/chat`. This is
-  progress, not token-by-token streaming: providers are still called without streaming.
+  provider attempt (provider, outcome, milliseconds, never answer text), then `done` with the same body as `/api/chat`. These
+  three are unchanged; a client that knows only them keeps working. Further events: `status` (provider, role, `started` |
+  `streaming` | `restarted` | `cancelled`), `stage` (an intermediate result of `verify`/`agents`/`debate`: agent, provider, ok,
+  round, output cut to 2000 characters) and `synthesis` (the final answer as soon as the mode has it). With `"stream_tokens": true`
+  the providers are called in streaming mode and `token` events (provider, role, text) carry the answer as it is written; only
+  prose roles stream (answers, research, reasoning, coding, data analysis), never the JSON-producing judge or reviewers. Streamed
+  replies may lack token counts. Streaming against real providers is unverified: run `python -m mie.smoke`.
+- **In the web page**: *live progress* + *stream text* show each provider's text as it is written, *Stop* cancels the run, and
+  *conversation* keeps a thread (*New conversation* starts another).
+  The page follows the Web Interface Guidelines checklist (labels, skip link, live status region, visible focus, Ctrl/⌘+Enter to send).
+- **Cancellation**: closing the connection, or `POST /api/chat/cancel {"request_id": "..."}` (the id is in the `start` event),
+  stops new provider attempts and closes the ones in flight. A cancelled run is not cached and does not count against a provider.
+- **Conversations**: `{"prompt": "...", "conversation_id": "new" | "<id>"}` keeps the history on the server (the response has
+  `conversation: {id, turns}`); each id is isolated, one request at a time per id (409 otherwise), and `messages` cannot be combined
+  with an id. Without an id nothing changes. History is memory-only (`MIE_CONVERSATION_TTL_HOURS`, `MIE_CONVERSATION_MAX`) unless
+  `STORE_CONTENT=1`. Routes: `GET /api/conversations` (ids and sizes, no text), `GET /api/conversations/<id>`,
+  `POST /api/conversations/delete {"id"}`; "delete history" clears them too. Conversation requests bypass the cache.
 
 ## Persistence, quotas and metrics
 Everything uses `sqlite3` from the standard library (`MIE_DB`, default `mie.db`, created with mode `0600`).

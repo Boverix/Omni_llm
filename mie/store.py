@@ -37,10 +37,18 @@ MIGRATIONS = [
         signal TEXT NOT NULL, good INTEGER NOT NULL);
     CREATE INDEX outcomes_ts ON outcomes(ts);
     """,
+    # v4: conversation threads. Rows exist only when content storage is on (STORE_CONTENT=1): they are the user's own text.
+    """
+    CREATE TABLE conversation_messages(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, conv TEXT NOT NULL, ts REAL NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL);
+    CREATE INDEX conversation_messages_conv ON conversation_messages(conv, id);
+    CREATE INDEX conversation_messages_ts ON conversation_messages(ts);
+    """,
 ]
 
 
-PURGE_OUTCOMES = ("DELETE FROM outcomes", "DELETE FROM outcomes WHERE ts < ?")   # deleted with the rest, not reported
+PURGE_OUTCOMES = ("DELETE FROM outcomes", "DELETE FROM outcomes WHERE ts < ?")
+PURGE_CONVERSATIONS = ("DELETE FROM conversation_messages", "DELETE FROM conversation_messages WHERE ts < ?")   # deleted with the rest, not reported
 PURGE_SQL = {  # constant statements: no string building anywhere near user input
     "runs": ("DELETE FROM runs", "DELETE FROM runs WHERE ts < ?"),
     "calls": ("DELETE FROM calls", "DELETE FROM calls WHERE ts < ?"),
@@ -119,11 +127,39 @@ class Store:
                     out[table] = self._db.execute(delete_all).rowcount
                 else:
                     out[table] = self._db.execute(delete_old, (older_than_ts,)).rowcount
-            if older_than_ts is None:
-                self._db.execute(PURGE_OUTCOMES[0])
-            else:
-                self._db.execute(PURGE_OUTCOMES[1], (older_than_ts,))
+            for hidden in (PURGE_OUTCOMES, PURGE_CONVERSATIONS):     # deleted with the rest, not reported
+                if older_than_ts is None:
+                    self._db.execute(hidden[0])
+                else:
+                    self._db.execute(hidden[1], (older_than_ts,))
             return out
+
+    def save_conversation(self, conv: str, messages: list, ts: float) -> None:
+        """Replace the stored messages of a conversation. Does nothing unless content storage is on."""
+        if not self.store_content:
+            return
+        with self._lock:
+            self._db.execute("DELETE FROM conversation_messages WHERE conv = ?", (conv,))
+            self._db.executemany("INSERT INTO conversation_messages(conv, ts, role, content) VALUES (?,?,?,?)",
+                                 [(conv, ts, m.role, m.content) for m in messages])
+
+    def conversation(self, conv: str) -> list[tuple[str, str, float]]:
+        with self._lock:
+            return self._db.execute("SELECT role, content, ts FROM conversation_messages WHERE conv = ? ORDER BY id LIMIT 1000",
+                                    (conv,)).fetchall()
+
+    def conversations(self) -> list[tuple[str, int, float]]:
+        with self._lock:
+            return [(c, n // 2, t) for c, n, t in self._db.execute(
+                "SELECT conv, COUNT(*), MAX(ts) FROM conversation_messages GROUP BY conv ORDER BY MAX(ts) DESC LIMIT 1000")]
+
+    def delete_conversation(self, conv: str) -> int:
+        with self._lock:
+            return self._db.execute("DELETE FROM conversation_messages WHERE conv = ?", (conv,)).rowcount
+
+    def clear_conversations(self) -> int:
+        with self._lock:
+            return self._db.execute(PURGE_CONVERSATIONS[0]).rowcount // 2
 
     def clear_outcomes(self) -> int:
         """Forget everything learned (the request history stays). Returns the number of rows removed."""

@@ -50,5 +50,8 @@
   Summaries and run records keep counts, never queries, addresses or page text. Web answers are not cached.
 - Tier instances are named `<name>:<tier>`; anything that derives an env-var name from a provider name must use `Provider.env_name`
   / `model_setting`, not `name.upper()`.
-- Not supported, open ideas: token-by-token streaming (needs provider SSE in the adapter), provider-native JSON mode
+- Streaming (`mie/streaming.py`): `start`/`call`/`done` stay unchanged; tokens only with `stream_tokens`, only for prose roles, never the
+  judge/reviewers. Cancelling must close connections (`CancelToken.on_cancel`); `cancelled` is a no-penalty kind and never cached.
+- Conversation text (`mie/conversations.py`) lives in memory unless `STORE_CONTENT=1`; list routes return ids and sizes only.
+- Not supported, open ideas: provider-native JSON mode
   (unverified per provider), more non-arithmetic evaluation categories.

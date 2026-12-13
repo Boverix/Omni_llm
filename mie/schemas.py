@@ -1,6 +1,7 @@
 """Request validation and the normalized provider result (stdlib dataclasses only)."""
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -12,6 +13,7 @@ REVISE_WHEN = ("any", "agreement", "tool")   # when verify/agents may overrule a
 HISTORY_OVERFLOW = ("trim", "summarize")   # what happens to turns beyond max_history_tokens (see mie/history.py)
 JUDGE_STYLES = ("select", "synthesize")   # consensus/debate judge: pick and consolidate, or write a fresh synthesis (see consensus.SYNTHESIS_RULE)
 ROLES = ("system", "user", "assistant")
+CONVERSATION_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
 class ValidationError(ValueError):
@@ -81,6 +83,8 @@ class ChatRequest:
     history_overflow: str = "trim"   # with max_history_tokens: "trim" the oldest turns, or "summarize" them in one extra call
     json_schema: dict | None = None   # optional: a JSON Schema subset the answer's JSON is checked against (mie/verifiers.py)
     research: bool = False   # opt-in: search the web and cite sources (mie/research.py; needs MIE_SEARCH_URL)
+    stream_tokens: bool = False   # on /api/chat/stream: also send the answer piece by piece as `token` events (mie/streaming.py)
+    conversation_id: str | None = None   # optional thread: the server keeps the history of this conversation (mie/conversations.py)
 
     @classmethod
     def from_json(cls, data: Any) -> "ChatRequest":
@@ -112,9 +116,16 @@ class ChatRequest:
         overflow = data.get("history_overflow", "trim")
         if overflow not in HISTORY_OVERFLOW:
             raise ValidationError(f"'history_overflow' must be one of {HISTORY_OVERFLOW}")
-        research = data.get("research", False)
-        if not isinstance(research, bool):
-            raise ValidationError("'research' must be true or false")
+        research, tokens = data.get("research", False), data.get("stream_tokens", False)
+        if not isinstance(research, bool) or not isinstance(tokens, bool):
+            raise ValidationError("'research' and 'stream_tokens' must be true or false")
+        cid = data.get("conversation_id")
+        if cid is not None and (not isinstance(cid, str) or not CONVERSATION_ID.fullmatch(cid)):
+            raise ValidationError("'conversation_id' must be 'new' or 1-64 letters, digits, '-' or '_'")
+        if cid is not None and not prompt:
+            raise ValidationError("'prompt' is required with 'conversation_id'")
+        if cid is not None and messages:
+            raise ValidationError("send 'prompt' with 'conversation_id': the server already holds the earlier messages")
         schema = data.get("json_schema")
         if schema is not None and (problem := schema_problem(schema)):
             raise ValidationError(f"'json_schema' {problem}")
@@ -127,7 +138,7 @@ class ChatRequest:
                    _integer(data, "max_tokens", 1024, 1, 16_384), privacy,
                    _integer(data, "max_providers", None, 1, 6), _integer(data, "rounds", 2, 1, 3),
                    _integer(data, "max_calls", 12, 2, 20), allow, grow, style, revise,
-                   _integer(data, "max_history_tokens", None, 256, 200_000), overflow, schema, research)
+                   _integer(data, "max_history_tokens", None, 256, 200_000), overflow, schema, research, tokens, cid)
 
     def to_messages(self) -> list[Message]:
         out: list[Message] = []

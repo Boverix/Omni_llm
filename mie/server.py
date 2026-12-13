@@ -6,6 +6,8 @@ import dataclasses
 import hmac
 import json
 import logging
+import select
+import socket
 import sys
 import threading
 import time
@@ -16,10 +18,12 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from mie.cache import DEDUP_WAIT_S, ResponseCache
 from mie.calls import REQUEST_ID, add_observer, list_models_tracked
+from mie.conversations import Conversations
 from mie.orchestrator import run_chat
 from mie.providers.base import Provider, ProviderError
-from mie.schemas import ChatRequest, ChatResponse, ValidationError
+from mie.schemas import CONVERSATION_ID, ChatRequest, ChatResponse, ValidationError
 from mie.security import Security
+from mie.streaming import CANCEL, EMIT, WANT_TOKENS, CancelToken
 from mie.telemetry import Telemetry
 
 log = logging.getLogger("mie.server")
@@ -37,9 +41,13 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, addr, providers: dict[str, Provider], token: str = "", telemetry: Telemetry | None = None,
-                 security: Security | None = None, cache: ResponseCache | None = None):
+                 security: Security | None = None, cache: ResponseCache | None = None,
+                 conversations: Conversations | None = None):
         super().__init__(addr, Handler)
         self.providers, self.token, self.telemetry, self.cache = providers, token, telemetry, cache
+        self.conversations = conversations if conversations is not None else Conversations()
+        self.inflight: dict[str, CancelToken] = {}        # streamed requests that can be cancelled, by request id
+        self.inflight_lock = threading.Lock()
         self.security = security or Security()
         self.security.bind(self.server_port)
         self._conn_slots = threading.BoundedSemaphore(self.security.max_connections)
@@ -204,6 +212,12 @@ class Handler(BaseHTTPRequestHandler):
             rid = path.rsplit("/", 1)[1]
             row = tel.store.run(int(rid)) if rid.isdigit() else None
             return self._json(200, row) if row else self._error(404, "run not found")
+        if path == "/api/conversations":
+            return self._json(200, self.server.conversations.info())
+        if path.startswith("/api/conversations/"):
+            cid = unquote(path.rsplit("/", 1)[1])
+            history = self.server.conversations.history(cid) if CONVERSATION_ID.fullmatch(cid) else []
+            return self._json(200, {"id": cid, "messages": [m.to_dict() for m in history]}) if history else self._error(404, "conversation not found")
         parts = path.split("/")  # ['', 'api', 'providers', name, 'models']
         if len(parts) == 5 and parts[2] == "providers" and parts[4] == "models":
             p = self.server.providers.get(unquote(parts[3]))   # tier instances are named like groq:strong, which clients may encode
@@ -218,16 +232,35 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post(self) -> None:
         path = self.path.split("?")[0].rstrip("/")
-        if path not in ("/api/chat", "/api/chat/stream", "/api/purge"):
+        if path not in ("/api/chat", "/api/chat/stream", "/api/purge", "/api/chat/cancel", "/api/conversations/delete"):
             return self._error(404, "not found")
-        if not self._gate(path, needs_auth=True, chat=path != "/api/purge"):
+        if not self._gate(path, needs_auth=True, chat=path in ("/api/chat", "/api/chat/stream")):
             return
         raw = self._read_body()
         if raw is None:
             return
         if path == "/api/purge":
             return self._purge(raw)
+        if path in ("/api/chat/cancel", "/api/conversations/delete"):
+            return self._small_action(path, raw)
         self._chat(raw, stream=path == "/api/chat/stream")
+
+    def _small_action(self, path: str, raw: bytes) -> None:
+        """POST /api/chat/cancel {"request_id"} and POST /api/conversations/delete {"id"}."""
+        try:
+            body = json.loads(raw)
+            key = body.get("request_id" if path.endswith("cancel") else "id")
+            if not isinstance(key, str) or len(key) > 64:
+                raise ValueError
+        except (ValueError, AttributeError, RecursionError):
+            return self._error(422, "send {\"request_id\": \"...\"}" if path.endswith("cancel") else "send {\"id\": \"...\"}")
+        if path.endswith("cancel"):
+            with self.server.inflight_lock:
+                token = self.server.inflight.get(key)
+            if token is not None:
+                token.set()
+            return self._json(200, {"cancelled": token is not None})
+        return self._json(200, {"deleted": self.server.conversations.delete(key)})
 
     def _read_body(self) -> bytes | None:
         """Read the request body (bounded). Sends the error response itself and returns None when it cannot."""
@@ -270,8 +303,11 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- progress streaming (server-sent events) -------------------------------------
     _stream_alive = False
+    _sse_lock: threading.Lock | None = None
+    _cancel: CancelToken | None = None
 
     def _begin_stream(self, rid: str, mode: str) -> None:
+        self._sse_lock = threading.Lock()                   # tokens arrive from several provider threads at once
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("X-Accel-Buffering", "no")        # tell nginx not to hold events back
@@ -283,13 +319,28 @@ class Handler(BaseHTTPRequestHandler):
         self._sse("start", {"request_id": rid, "mode": mode})
 
     def _sse(self, event: str, data: dict) -> None:
-        if not self._stream_alive:
+        if not self._stream_alive or self._sse_lock is None:
             return
         try:
-            self.wfile.write(f"event: {event}\ndata: {json.dumps(data)}\n\n".encode())
-            self.wfile.flush()
-        except OSError:                                      # the client left; the request still finishes, we just stop writing
+            with self._sse_lock:
+                self.wfile.write(f"event: {event}\ndata: {json.dumps(data)}\n\n".encode())
+                self.wfile.flush()
+        except OSError:                                      # the client left: stop writing and stop spending quota for it
             self._stream_alive = False
+            if self._cancel is not None:
+                self._cancel.set()
+
+    def _watch_disconnect(self, token: CancelToken, stop: threading.Event) -> None:
+        """Cancel when the client closes its end, even while no event is being written (a provider may take a minute)."""
+        sock = self.connection
+        while not stop.wait(1.0):
+            try:
+                if select.select([sock], [], [], 0)[0] and sock.recv(1, socket.MSG_PEEK) == b"":
+                    token.set()
+                    return
+            except (OSError, ValueError):
+                token.set()
+                return
 
     def _run_chat(self, req: ChatRequest, stream: bool = False) -> tuple[ChatResponse, str, int] | None:
         """Run the request under the concurrency cap. Returns (response, request id, milliseconds) or None after a 503."""
@@ -297,12 +348,23 @@ class Handler(BaseHTTPRequestHandler):
         if not sec.slots.acquire(blocking=False):
             self._retry(503, "too many concurrent requests", 1)
             return None
-        unsubscribe = None
+        unsubscribe, stop, token = None, threading.Event(), None
         try:
             rid = uuid.uuid4().hex[:12]
             REQUEST_ID.set(rid)
+            EMIT.set(None)                                   # handler threads are reused: never inherit another request's stream
+            CANCEL.set(None)
+            WANT_TOKENS.set(False)
+            self._cancel = None
             if stream:
                 self._begin_stream(rid, req.mode)
+                token = self._cancel = CancelToken()
+                with self.server.inflight_lock:
+                    self.server.inflight[rid] = token
+                EMIT.set(self._sse)
+                CANCEL.set(token)
+                WANT_TOKENS.set(req.stream_tokens)
+                threading.Thread(target=self._watch_disconnect, args=(token, stop), daemon=True).start()
                 # Progress = one event per provider attempt of THIS request: timings and outcome only, never answer text.
                 unsubscribe = add_observer(lambda ev: ev.request_id == rid and self._sse(
                     "call", {"provider": ev.provider, "ok": ev.ok, "latency_ms": ev.latency_ms, "error_kind": ev.error_kind}))
@@ -310,6 +372,10 @@ class Handler(BaseHTTPRequestHandler):
             resp = asyncio.run(run_chat(req, self.server.providers))
             return resp, rid, int((time.monotonic() - start) * 1000)
         finally:
+            stop.set()
+            if token is not None:
+                with self.server.inflight_lock:
+                    self.server.inflight.pop(rid, None)
             if unsubscribe:
                 unsubscribe()
             sec.slots.release()
@@ -340,8 +406,8 @@ class Handler(BaseHTTPRequestHandler):
             if ran is None:
                 return None
             resp = ran[0]
-            if key and (stream or leader):
-                cache.put(key, resp)
+            if key and (stream or leader) and not (self._cancel is not None and self._cancel.is_set()):
+                cache.put(key, resp)                         # an abandoned run may hold only part of an answer
             return ran[0], ran[1], ran[2], "miss" if key else None
         finally:
             if flight is not None and leader:
@@ -352,26 +418,48 @@ class Handler(BaseHTTPRequestHandler):
         if parsed is None:
             return
         req, findings, masked = parsed
-        outcome = self._obtain(req, stream)
-        if outcome is None:
-            return
-        resp, rid, ms, cache_state = outcome
-        if self.server.telemetry:
-            try:
-                self.server.telemetry.record_run(req, resp, rid, ms, cache_state)
-            except Exception:  # persistence problems must never fail the user's request
-                log.error("could not record run")
-        log.info("chat rid=%s mode=%s calls=%d ms=%d answered=%s masked=%d cache=%s stream=%s", rid, resp.mode, resp.calls, ms,
-                 resp.answer is not None, masked, cache_state, stream)
-        body = {**resp.to_dict(), "request_id": rid}
-        if cache_state:
-            body["cache"] = cache_state
-        if masked:
-            body["sensitive_masked"] = [{"kind": f["kind"], "where": f["where"]} for f in findings]
-        if stream:
-            self._sse("done", body)
-        else:
-            self._json(200, body, headers={"X-Request-Id": rid})
+        conv, cid, history = None, None, []
+        if req.conversation_id:
+            conv = self.server.conversations
+            if not conv.enabled:
+                return self._error(422, "conversations are switched off (MIE_CONVERSATION_TTL_HOURS=0)")
+            cid = conv.new_id() if req.conversation_id == "new" else req.conversation_id
+            if not conv.acquire(cid):          # two requests at once would interleave the thread
+                return self._retry(409, "another request in this conversation is still running", 1)
+        try:
+            run_req = req
+            if conv is not None:
+                history = conv.history(cid)
+                run_req = dataclasses.replace(req, messages=history or None, conversation_id=cid)
+            outcome = self._obtain(run_req, stream)
+            if outcome is None:
+                return
+            resp, rid, ms, cache_state = outcome
+            turns = None
+            if conv is not None:
+                abandoned = self._cancel is not None and self._cancel.is_set()     # a cut-off answer must not become history
+                turns = conv.append(cid, req.prompt, resp.answer) if resp.answer and not abandoned else len(history) // 2
+            if self.server.telemetry:
+                try:
+                    self.server.telemetry.record_run(req, resp, rid, ms, cache_state)
+                except Exception:  # persistence problems must never fail the user's request
+                    log.error("could not record run")
+            log.info("chat rid=%s mode=%s calls=%d ms=%d answered=%s masked=%d cache=%s stream=%s", rid, resp.mode, resp.calls, ms,
+                     resp.answer is not None, masked, cache_state, stream)
+            body = {**resp.to_dict(), "request_id": rid}
+            if cache_state:
+                body["cache"] = cache_state
+            if conv is not None:
+                body["conversation"] = {"id": cid, "turns": turns}
+            if masked:
+                body["sensitive_masked"] = [{"kind": f["kind"], "where": f["where"]} for f in findings]
+            if stream:
+                self._sse("done", body)
+            else:
+                self._json(200, body, headers={"X-Request-Id": rid})
+        finally:
+            if conv is not None:
+                conv.release(cid)
 
     def _purge(self, raw: bytes) -> None:
         tel = self.server.telemetry
@@ -390,4 +478,6 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(422, "send {\"all\": true} or {\"older_than_days\": N}")
         deleted = tel.store.purge(cutoff)
         cleared = self.server.cache.clear() if (self.server.cache and cutoff is None) else 0   # "delete everything" includes cached answers
+        if cutoff is None:
+            self.server.conversations.clear()                       # ... and conversation threads
         self._json(200, {"deleted": deleted, "cache_cleared": cleared})

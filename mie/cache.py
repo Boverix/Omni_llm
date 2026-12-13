@@ -51,7 +51,7 @@ class ResponseCache:
         return self.ttl > 0
 
     def cacheable(self, req: ChatRequest) -> bool:
-        return self.enabled and not req.research and (req.temperature == 0 or self.cache_all)   # web answers go stale
+        return self.enabled and not req.research and not req.conversation_id and (req.temperature == 0 or self.cache_all)   # web answers go stale
 
     @staticmethod
     def key(req: ChatRequest) -> str:

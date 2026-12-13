@@ -12,14 +12,16 @@ from dataclasses import asdict, dataclass
 
 from mie import consensus as cons
 from mie.agents import (AGENTS, AgentSpec, draft_messages, parse_agent_json, review_messages, wrap)
-from mie.calls import Budget, _call, _call_grow, _fan_out, judge_results, total_tokens
+from mie.calls import Budget, _call, _call_grow, judge_results, total_tokens
 from mie.providers.base import Provider
 from mie.routing import Routing
 from mie.schemas import ChatRequest, ChatResponse, Message, ProviderResult
 from mie.learning import bias
+from mie.streaming import MAX_STAGE_OUTPUT, emit
 from mie.tools import check_claim
 
 OUTPUT_CAP = 4000
+PROSE_AGENTS = frozenset({"research", "reasoning", "coding", "data_analysis"})   # their text is for people; the others return JSON
 CAVEAT = ("Verification combines model review with deterministic arithmetic checks. "
           "No issues found is not proof of correctness.")
 DRAFT_BY_KIND = {"code": "coding", "data": "data_analysis", "research": "research", "reasoning": "reasoning"}
@@ -64,19 +66,28 @@ class Run:
         for p in cands:
             req = ChatRequest(messages=messages, temperature=spec.temperature,
                               max_tokens=max_tokens or self.req.max_tokens)
-            res = await (_call_grow if grow else _call)(p, req, self.timeout, budget=self.budget)
+            res = await (_call_grow if grow else _call)(p, req, self.timeout, budget=self.budget,
+                                                        role=spec.name if spec.name in PROSE_AGENTS else None)
             self.results.append(res)
             if res.ok:
                 st = Stage(spec.name, p.name, True, res.text[:OUTPUT_CAP], res.latency_ms, round=round_)
                 self.stages.append(st)
+                self._announce(st)
                 return st, res
             last_err = f"{p.name}: {res.error_kind}"
             if res.error_kind == "budget":
                 break
         st = Stage(spec.name, None, False, error=last_err, round=round_)
         self.stages.append(st)
+        self._announce(st)
         self.warnings.append(f"{spec.name} agent did not run ({last_err})")
         return st, None
+
+    @staticmethod
+    def _announce(st: "Stage") -> None:
+        """An intermediate result, for streamed requests (see mie/streaming.py)."""
+        emit("stage", {"agent": st.agent, "provider": st.provider, "ok": st.ok, "round": st.round,
+                       "output": st.output[:MAX_STAGE_OUTPUT], "error": st.error})
 
     async def structured(self, spec: AgentSpec, messages: list[Message], avoid=frozenset()) -> tuple[Stage, dict | None]:
         st, res = await self.call(spec, messages, avoid, max_tokens=1500, grow=True)

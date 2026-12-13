@@ -38,6 +38,7 @@ HINTS = {
     "overloaded": "provider is overloaded: retry later",
     "too_large": "request rejected as too large",
     "context_exceeded": "prompt exceeded the model's context window",
+    "cancelled": "the request was cancelled by the client before the provider finished",
     "truncated": "the reply was cut off before any text (reasoning models think first): raise max_tokens or disable thinking",
 }
 PROMPT = "Reply with the single word: OK"

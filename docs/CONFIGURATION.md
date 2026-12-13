@@ -30,6 +30,8 @@ servers `OLLAMA`, `LMSTUDIO`, `LLAMACPP`.
 | `MIE_SEARCH_URL` | none | Turns on web research for requests that send `"research": true`: the full address of your search endpoint (for example a SearXNG instance's `/search`). It is trusted, so it may be on localhost. The first 300 characters of the user's last message are sent to it as the query. Without it, `research: true` only reports `not configured`. The reply formats are the services' published JSON as the author knows it and have not been checked against the live services. |
 | `MIE_SEARCH_STYLE` | `searxng` | `searxng` or `brave`: how to talk to the search endpoint and read its results. |
 | `MIE_SEARCH_KEY` | none | Key for the search endpoint, sent in a header (`X-Subscription-Token` for `brave`, `Authorization: Bearer` otherwise), never in the address, a log or an error. |
+| `MIE_CONVERSATION_TTL_HOURS` | 24 | How long an idle conversation thread (request field `conversation_id`) is kept in memory; 0 switches threads off. With `STORE_CONTENT=1` threads are also stored in the database and do not expire by this setting. |
+| `MIE_CONVERSATION_MAX` | 100 | Most conversation threads kept at once; the least recently used goes first. |
 | `MIE_RESEARCH_SOURCES` | 4 | How many pages to fetch per request (1-8, at most two from one site). Pages are fetched over https only from public addresses; see README. |
 | `SUMMARY_PROVIDER` | none | Preferred provider for the history summary (`history_overflow: "summarize"`). Without it the best ranked provider that satisfies the request's privacy class writes the summary. A named provider that is unavailable falls back to trimming. |
 

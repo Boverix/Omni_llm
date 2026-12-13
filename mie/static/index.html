@@ -1,24 +1,31 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark">
 <title>MIE - Multi-LLM Intelligence Engine</title>
 <link rel="stylesheet" href="/static/app.css"></head><body>
+<a class="skip" href="#prompt">Skip to the question</a>
+<main>
 <h1>Multi-LLM Intelligence Engine</h1>
-<div id="providers" class="row"></div>
-<textarea id="prompt" placeholder="Ask something..."></textarea>
+<div id="providers" class="row" role="group" aria-label="Providers"></div>
+<label class="sr" for="prompt">Your question</label>
+<textarea id="prompt" placeholder="Ask something… (Ctrl/⌘+Enter sends)" spellcheck="true"></textarea>
 <div class="row">
-  <select id="mode"><option value="auto">Auto (router decides)</option><option value="consensus">Consensus (compare + judge)</option><option value="verify">Verify (draft + review + fix)</option><option value="agents">Agents (pipeline by task)</option><option value="debate">Debate (rounds + judge)</option><option value="multi">Multi AI (parallel)</option><option value="single">Single AI (failover)</option></select>
-  <select id="revise" title="verify/agents: when may a reviewer overrule the draft?"><option value="any">Review may overrule: any concern</option><option value="agreement">Review may overrule: two reviewers agree</option><option value="tool">Review may overrule: calculator evidence only</option></select>
-  <select id="privacy"><option value="any">Any provider</option><option value="no-training">No-training providers only</option></select>
+  <select id="mode" aria-label="Mode"><option value="auto">Auto (router decides)</option><option value="consensus">Consensus (compare + judge)</option><option value="verify">Verify (draft + review + fix)</option><option value="agents">Agents (pipeline by task)</option><option value="debate">Debate (rounds + judge)</option><option value="multi">Multi AI (parallel)</option><option value="single">Single AI (failover)</option></select>
+  <select id="revise" aria-label="Review policy" title="verify/agents: when may a reviewer overrule the draft?"><option value="any">Review may overrule: any concern</option><option value="agreement">Review may overrule: two reviewers agree</option><option value="tool">Review may overrule: calculator evidence only</option></select>
+  <select id="privacy" aria-label="Provider privacy"><option value="any">Any provider</option><option value="no-training">No-training providers only</option></select>
   <label class="meta"><input type="checkbox" id="live" checked> live progress</label>
+  <label class="meta" title="show the answers as they are written (providers are called in streaming mode)"><input type="checkbox" id="tokens" checked> stream text</label>
+  <label class="meta" title="keep the earlier questions and answers of this conversation on the server (memory only unless STORE_CONTENT=1)"><input type="checkbox" id="convo"> conversation</label>
+  <button id="newconvo" type="button" hidden>New conversation</button>
   <label class="meta" title="temperature 0: the same question gives the same answer, and repeats can be served from the cache"><input type="checkbox" id="det"> reproducible (cacheable)</label>
   <label class="meta"><input type="checkbox" id="allowsens"> send even if secrets are detected</label>
-  <input id="token" type="password" placeholder="App token (if set)" autocomplete="off">
-  <button id="send">Send</button><span id="status" class="meta"></span>
+  <input id="token" type="password" name="app-token" aria-label="App token" placeholder="App token (if set)…" autocomplete="off" spellcheck="false">
+  <button id="send">Send</button><button id="stop" type="button" hidden>Stop</button><span id="status" class="meta" role="status" aria-live="polite"></span>
 </div>
-<div id="final"></div>
+<div id="final" aria-live="polite"></div>
 <div id="out" class="grid"></div>
 <hr>
 <details id="dash"><summary><b>Dashboard</b> <span class=meta>usage, success rate, latency</span></summary>
-<div class="row"><select id="hours"><option value="1">last hour</option><option value="24" selected>last 24 h</option><option value="168">last 7 days</option></select><button id="refresh">Refresh</button><button id="purge" class="danger">Delete history…</button><span id="dstatus" class="meta"></span></div>
+<div class="row"><select id="hours" aria-label="Time range"><option value="1">last hour</option><option value="24" selected>last 24 h</option><option value="168">last 7 days</option></select><button id="refresh">Refresh</button><button id="purge" class="danger">Delete history…</button><span id="dstatus" class="meta" role="status" aria-live="polite"></span></div>
 <div id="dashbody"></div></details>
+</main>
 <script src="/static/app.js" defer></script></body></html>

@@ -12,6 +12,7 @@ from mie.assurance import build as build_assurance
 from mie.history import fit_history
 from mie.providers.base import Provider
 from mie.research import augment, gather, map_claims
+from mie.streaming import emit
 from mie.learning import estimate
 from mie.routing import classify, headroom, rank
 from mie.schemas import ChatRequest, ChatResponse, ProviderResult
@@ -89,6 +90,8 @@ async def run_chat(
         if sources:
             req = augment(req, sources)
     resp = await _route_and_run(req, providers, timeout, rng)
+    if resp.answer:
+        emit("synthesis", {"mode": resp.mode, "text": resp.answer})      # the finished answer, for streams that showed pieces of it
     if research_note is not None:
         resp.research = {**research_note, **(map_claims(resp.answer, sources) if sources else {})}
     try:
@@ -125,7 +128,7 @@ async def _route_and_run(req: ChatRequest, providers: dict[str, Provider], timeo
     if mode == "single":
         results: list[ProviderResult] = []
         for p in usable:  # ranked order = failover order
-            r = await (_call_grow if req.grow else _call)(p, req, timeout, budget=counter)
+            r = await (_call_grow if req.grow else _call)(p, req, timeout, budget=counter, role="answer")
             results.append(r)
             if r.ok:
                 break
