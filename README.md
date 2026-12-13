@@ -45,9 +45,13 @@ Find valid model ids for your key: `GET /api/providers/<name>/models`. A provide
   is used (`MIE_AUTO_CONSENSUS_SHARE`).
 - **Several models per account**: `GROQ_MODEL_STRONG=...` adds the provider `groq:strong` with its own counters, cooldowns, quota
   limits and routing tag; use that name in `MIE_PREFER`, `providers` and `JUDGE_PROVIDER`.
-- **Adaptive preference (opt-in, `MIE_ADAPTIVE=1`)**: the consensus judge's scores are stored as numbers per provider and task
-  kind and nudge routing by at most 1 point once enough answers were judged; `MIE_PREFER` still wins. Check it against your own
-  evaluation before relying on it: a judge can be biased.
+- **Learning from outcomes (opt-in, `MIE_ADAPTIVE=1`)**: every request records, per provider and task kind, whether it answered
+  or ran out of tokens, whether the consensus judge ranked its answer among the best, and whether the calculator confirmed its
+  arithmetic (numbers only, never text). Old outcomes fade (half-life 14 days) and each provider is compared with the others.
+  The record moves routing by at most 3 points, orders the drafter of `verify`/`agents` and the judge of `consensus`, and lets
+  `auto` skip consensus when the best provider wins at least 75% of its comparisons on that kind of task (`MIE_AUTO_TRUST`).
+  `MIE_PREFER` still wins, and `routing` explains every adjustment. Outcomes are recorded even while the switch is off.
+  `python -m mie.learn` shows what has been learned and `python -m mie.learn --reset` forgets it.
 - Per-provider health: circuit breaker, `Retry-After` cooldowns, local RPM guard, one bounded retry.
 - **Local models** (Ollama, LM Studio, llama.cpp): set `<NAME>_MODEL`, no key needed. They count as `no-training`
   providers, so `privacy: "no-training"` requests can use them; slower models get a 180 s default timeout.

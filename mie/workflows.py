@@ -16,6 +16,7 @@ from mie.calls import Budget, _call, _call_grow, _fan_out, judge_results, total_
 from mie.providers.base import Provider
 from mie.routing import Routing
 from mie.schemas import ChatRequest, ChatResponse, Message, ProviderResult
+from mie.learning import bias
 from mie.tools import check_claim
 
 OUTPUT_CAP = 4000
@@ -39,15 +40,18 @@ class Stage:
 
 class Run:
     """State shared by the stages of one workflow execution."""
-    def __init__(self, req: ChatRequest, ranked: list[Provider], timeout: float, budget: Budget):
+    def __init__(self, req: ChatRequest, ranked: list[Provider], timeout: float, budget: Budget,
+                 learned: dict[str, float] | None = None):
         self.req, self.ranked, self.timeout, self.budget = req, ranked, timeout, budget
+        self.learned = learned or {}      # name -> quality above/below average for this kind of task (empty until learned)
         self.stages: list[Stage] = []
         self.results: list[ProviderResult] = []
         self.warnings: list[str] = []
 
     def candidates(self, spec: AgentSpec, avoid: set[str]) -> list[Provider]:
         idx = {p.name: i for i, p in enumerate(self.ranked)}
-        return sorted(self.ranked, key=lambda p: (p.name in avoid, -len(set(spec.prefer_tags) & set(p.tags)), idx[p.name]))
+        return sorted(self.ranked, key=lambda p: (p.name in avoid, -len(set(spec.prefer_tags) & set(p.tags)),
+                                                  -self.learned.get(p.name, 0.0), idx[p.name]))
 
     async def call(self, spec: AgentSpec, messages: list[Message], avoid: set[str] = frozenset(),
                    max_tokens: int | None = None, round_: int | None = None, provider: Provider | None = None,
@@ -287,7 +291,7 @@ def _finish(run: Run, mode: str, answer: str | None, report: dict) -> ChatRespon
 
 
 async def run_workflow(req: ChatRequest, routing: Routing, timeout: float, rng: random.Random | None = None) -> ChatResponse:
-    run = Run(req, routing.ranked, timeout, Budget(req.max_calls))
+    run = Run(req, routing.ranked, timeout, Budget(req.max_calls), bias(routing.profile.kinds, routing.ranked))
     if not routing.ranked:
         run.warnings.append("no usable providers")
         return _finish(run, req.mode, None, {"name": req.mode})

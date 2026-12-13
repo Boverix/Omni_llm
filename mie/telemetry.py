@@ -8,13 +8,14 @@ from __future__ import annotations
 import time
 
 from mie.calls import CallEvent, add_observer
+from mie.learning import aggregate, outcomes_of
 from mie.providers.base import Provider
 from mie.quota import UsageTracker
 from mie.schemas import ChatRequest, ChatResponse
 from mie.store import Store
 
 PURGE_EVERY_S = 6 * 3600
-SKILL_DAYS = 30        # judge scores older than this no longer influence routing
+SKILL_DAYS = 30        # outcomes older than this no longer influence routing
 SKILL_CACHE_S = 60.0   # routing reads one cached table instead of querying per request
 RESYNC_S = 30.0   # how often usage totals are re-read from the database (other processes also record into it)
 
@@ -35,23 +36,6 @@ def summarize(resp: ChatResponse, cache_state: str | None = None) -> dict:
     if c:
         meta.update(consensus_method=c.get("method"), judge_is_participant=c.get("judge_is_participant"))
     return meta
-
-
-def judged_scores(resp: ChatResponse) -> list[tuple[str, str, float]]:
-    """(provider, task kind, score 0-1) for each answer the consensus judge rated. Numbers and names only.
-
-    The judge's own answer is left out when it also took part: judges favour their own writing."""
-    c = resp.consensus
-    if not c or c.get("method") != "judge" or not resp.routing:
-        return []
-    kinds = resp.routing.get("profile", {}).get("kinds") or ["general"]
-    out = []
-    for label, dims in (c.get("scores") or {}).items():
-        provider, values = (c.get("labels") or {}).get(label), [v for v in dims.values() if isinstance(v, (int, float))]
-        if not provider or not values or (c.get("judge_is_participant") and provider == c.get("judge")):
-            continue
-        out += [(provider, k, sum(values) / len(values) / 10.0) for k in kinds]
-    return out
 
 
 class Telemetry:
@@ -78,10 +62,11 @@ class Telemetry:
             self._detach = add_observer(self.on_call)
 
     def skill(self) -> dict:
-        """(provider, kind) -> (mean judge score, answers judged), cached briefly."""
+        """(provider, kind) -> {"quality"|"reliability": (weighted wins, weighted outcomes)}, cached briefly."""
         if time.monotonic() - self._skill_at >= SKILL_CACHE_S:
             try:
-                self._skill = self.store.skill(time.time() - SKILL_DAYS * 86400)
+                now = time.time()
+                self._skill = aggregate(self.store.outcomes(now - SKILL_DAYS * 86400), now)
             except Exception:   # a locked database must never break routing
                 pass
             self._skill_at = time.monotonic()
@@ -115,8 +100,8 @@ class Telemetry:
                            calls=resp.calls, latency_ms=latency_ms, privacy=req.privacy, meta=summarize(resp, cache_state),
                            prompt=question, answer=resp.answer, report=resp.to_dict())
         try:
-            if (rows := judged_scores(resp)):
-                self.store.add_judgments(rows)
+            if cache_state not in ("hit", "dedup") and (rows := outcomes_of(resp)):   # a cached answer is not a new outcome
+                self.store.add_outcomes(rows)
         except Exception:
             pass
         self.maybe_purge()
@@ -131,8 +116,9 @@ class Telemetry:
         m = self.store.metrics(time.time() - hours * 3600)
         for p in m["providers"]:
             p["usage_today"] = self._usage(p["provider"])
-        m["skill"] = [{"provider": p, "kind": k, "mean_score": mean, "judged": n, "used_for_routing": self.adaptive}
-                      for (p, k), (mean, n) in sorted(self.store.skill(time.time() - SKILL_DAYS * 86400).items())]
+        m["skill"] = [{"provider": p, "kind": k, "used_for_routing": self.adaptive,
+                       **{g: {"rate": round(w / n, 3), "outcomes": round(n, 1)} for g, (w, n) in groups.items() if n}}
+                      for (p, k), groups in sorted(self.skill().items())]
         m["window_hours"] = hours
         m["content_stored"] = self.store.store_content
         return m

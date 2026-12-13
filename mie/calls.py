@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from mie import consensus as cons
+from mie.learning import JUDGE_KIND, bias
 from mie.providers.base import Provider, ProviderError
 from mie.retry import backoff_delay
 from mie.schemas import ChatRequest, ProviderResult
@@ -192,7 +193,7 @@ async def _judge_inner(
     judge_req = ChatRequest(messages=cons.build_judge_messages(req.to_messages(), labeled, req.judge_style),
                             temperature=0.0, max_tokens=2048)
     participants = {r.provider for r in ok}
-    for j in cons.judge_order(pool, participants, preferred)[:2]:  # at most two judge attempts
+    for j in cons.judge_order(pool, participants, preferred, bias([JUDGE_KIND], pool, "reliability"))[:2]:  # at most two judge attempts
         res = await _call_grow(j, judge_req, timeout, budget=budget)
         attempts.append(res)
         if not res.ok:

@@ -31,7 +31,7 @@ Act as a senior Python 3.10+ engineer and multi-LLM systems architect. Reply in 
 - Bounded retries (1) only for transient errors; 429/auth trigger cooldown, not retry. Never loop unboundedly on free quotas.
 
 ## 4. Data
-- Persistence is `sqlite3` (stdlib) with parameterized queries only and additive migrations. Prompts and answers are stored only with `STORE_CONTENT=1`; tables such as `judgments` hold names and numbers only.
+- Persistence is `sqlite3` (stdlib) with parameterized queries only and versioned migrations. Prompts and answers are stored only with `STORE_CONTENT=1`; tables such as `outcomes` (what `mie/learning.py` learns from) hold names and numbers only.
 
 ## 5. Known pitfalls
 - Majority or lexical agreement is not factual correctness; report it as agreement, not confidence.

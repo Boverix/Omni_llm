@@ -9,13 +9,11 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from mie.learning import LEARNED_MAX, adjustment, estimate
 from mie.providers.base import Provider
 from mie.schemas import ChatRequest
 
-ADAPTIVE_MIN_JUDGED = 5     # answers the judge must have rated (for this task kind) before it moves a provider
-ADAPTIVE_FULL_JUDGED = 20   # ... and the number at which the effect reaches full strength
-ADAPTIVE_MAX = 1.0          # largest adjustment either way: tags and headroom still matter, MIE_PREFER still wins
-PREFER_BONUS = 100.0   # MIE_PREFER outranks every other score component (tags, latency, headroom top out near +3)
+PREFER_BONUS = 100.0   # MIE_PREFER outranks every other score component (tags, latency, headroom top out near +3; learned at most LEARNED_MAX)
 
 KINDS = {
     "code": ("```", "python", "javascript", "typescript", "function", "bug", "traceback", "stack trace",
@@ -127,27 +125,13 @@ def headroom(p: Provider) -> float | None:
     return max(0.0, min(fracs)) if fracs else None
 
 
-def learned_skill(profile: Profile, providers: list[Provider]) -> dict[str, tuple[float, float]]:
-    """name -> (mean judge score for this kind of task, confidence 0-1) for providers with enough judged answers.
-
-    Only meaningful relative to the others (judges rate everyone high), so callers compare against the average."""
-    out = {}
-    for p in providers:
-        if p.skill_probe is None:
-            continue
-        seen = [r for k in profile.kinds if (r := p.skill_probe(k)) and r[1] >= ADAPTIVE_MIN_JUDGED]
-        if seen:
-            out[p.name] = (sum(m for m, _ in seen) / len(seen), min(1.0, min(n for _, n in seen) / ADAPTIVE_FULL_JUDGED))
-    return out
-
-
 def rank(profile: Profile, providers: dict[str, Provider], req: ChatRequest) -> Routing:
     routing = Routing(profile)
     explicit = req.providers is not None
     names = req.providers if explicit else list(providers)
     need = profile.est_tokens + req.max_tokens
-    skills = learned_skill(profile, [pr for n in dict.fromkeys(names) if (pr := providers.get(n))])
-    skill_base = sum(m for m, _ in skills.values()) / len(skills) if len(skills) >= 2 else None   # one rater alone proves nothing
+    known = [pr for n in dict.fromkeys(names) if (pr := providers.get(n))]
+    quality, reliability = estimate(profile.kinds, known, "quality"), estimate(profile.kinds, known, "reliability")
     for name in dict.fromkeys(names):  # de-duplicate, keep order
         p = providers.get(name)
         if p is None:
@@ -190,11 +174,10 @@ def rank(profile: Profile, providers: dict[str, Provider], req: ChatRequest) -> 
             if frac >= 0.9:
                 score -= 1.0
                 why_list.append("-1 near daily cap")
-        if skill_base is not None and p.name in skills:
-            mean, confidence = skills[p.name]
-            adj = max(-ADAPTIVE_MAX, min(ADAPTIVE_MAX, (mean - skill_base) * 5)) * confidence   # 0.2 apart = full strength
+        if p.name in quality or p.name in reliability:
+            adj, why = adjustment(quality.get(p.name), reliability.get(p.name))
             score += adj
-            why_list.append(f"{adj:+.2f} judged {mean:.2f} vs average {skill_base:.2f} on past '{'/'.join(profile.kinds)}' tasks")
+            why_list += [f"{w} on past '{'/'.join(profile.kinds)}' tasks" for w in why]
         if (learned := p.health.learned_headroom()) is not None:
             score += 0.5 * learned
             why_list.append(f"+{0.5 * learned:.2f} reported headroom ({learned:.0%} of the provider's own limit)")

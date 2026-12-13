@@ -184,10 +184,14 @@ def parse_judge(text: str, labels: set[str]) -> dict:
 
 
 # -- judge selection --------------------------------------------------------------
-def judge_order(candidates: list[Provider], participants: set[str], preferred: str | None = None) -> list[Provider]:
+def judge_order(candidates: list[Provider], participants: set[str], preferred: str | None = None,
+                learned: dict[str, float] | None = None) -> list[Provider]:
     """Order judge candidates: preferred first, then non-participants (a participant favours its own
-    answer), within each group providers tagged 'judge'/'strong' first."""
+    answer), within each group providers tagged 'judge'/'strong' first, then the one with the better record
+    as a judge (`learned`: name -> how much more often than average its verdicts could be used)."""
+    learned = learned or {}
+
     def key(p: Provider) -> tuple:
         return (p.name != preferred, p.name in participants,
-                not ({"judge", "strong"} & set(p.tags)))
+                not ({"judge", "strong"} & set(p.tags)), -learned.get(p.name, 0.0))
     return sorted(candidates, key=key)

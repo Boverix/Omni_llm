@@ -10,6 +10,7 @@ from collections import deque
 from mie.calls import Budget, _call, _call_grow, _fan_out, judge_results, total_tokens
 from mie.history import fit_history
 from mie.providers.base import Provider
+from mie.learning import estimate
 from mie.routing import classify, headroom, rank
 from mie.schemas import ChatRequest, ChatResponse, ProviderResult
 from mie.workflows import run_workflow
@@ -40,7 +41,10 @@ def _auto_decision(req: ChatRequest, routing) -> tuple[str, str]:
 
     Consensus costs several calls plus a judge. It is skipped (the best single provider answers instead) when
     * a provider that would take part is nearly out of quota (below MIE_AUTO_MIN_HEADROOM, default 0.2), or
-    * the share of the last auto requests that already used consensus has reached MIE_AUTO_CONSENSUS_SHARE (off unless set).
+    * the share of the last auto requests that already used consensus has reached MIE_AUTO_CONSENSUS_SHARE (off unless set), or
+    * (with MIE_ADAPTIVE) the best provider has a proven record on this kind of task: it wins at least MIE_AUTO_TRUST
+      (default 75%) of its comparisons, so the other answers would rarely change the result. Its outcomes fade with
+      time, so consensus returns on its own and the record is refreshed.
     """
     mode, why = _auto_wanted(req, routing)
     with _auto_lock:
@@ -62,6 +66,11 @@ def _auto_wanted(req: ChatRequest, routing) -> tuple[str, str]:
     low = [p.name for p in usable[:k] if (h := headroom(p)) is not None and h < floor]
     if low:
         return "single", f"quota low on {', '.join(low)} (below {floor:.0%} headroom): consensus would spend the rest"
+    trust = _env_float("MIE_AUTO_TRUST", 0.75, 0.5, 1.0)
+    top = estimate(routing.profile.kinds, usable, "quality").get(usable[0].name)
+    if top and top.confidence >= 0.5 and top.rate >= trust:
+        return "single", (f"{usable[0].name} has a proven record on '{'/'.join(routing.profile.kinds)}' tasks "
+                          f"(wins {top.rate:.0%} of its comparisons, {top.seen:.0f} outcomes; MIE_AUTO_TRUST {trust:.0%})")
     return "consensus", "complex task with enough quota"
 
 

@@ -37,8 +37,9 @@
 - Evaluation claims need the diagnostics (`judge decided N/M`) and the paired fixed/broke numbers, never accuracy alone.
 - Rate-limit headers (`mie/ratelimit.py`) are hostile input like everything else from a provider: bounded, linear, never raising;
   a count of zero blocks a provider only until the stated reset and never longer than `MAX_LIMIT_BLOCK`.
-- Routing adjustments from learned data (judge scores, reported headroom) are bounded and must stay far below `PREFER_BONUS`.
-  The judge's own answer is never scored by itself. `judgments` holds numbers and names only (the sentinel scan covers it).
+- Routing adjustments from learned data (outcomes in `mie/learning.py`, reported headroom) are bounded and must stay far below
+  `PREFER_BONUS`. Outcomes are relative (against the other providers), fade with age, and the judge's own answer is never rated by
+  itself. Outage kinds (429, auth) are not outcomes of a task. `outcomes` holds names and numbers only (the sentinel scan covers it).
 - Tier instances are named `<name>:<tier>`; anything that derives an env-var name from a provider name must use `Provider.env_name`
   / `model_setting`, not `name.upper()`.
 - Not supported, open ideas: token-by-token streaming (needs provider SSE in the adapter), provider-native JSON mode

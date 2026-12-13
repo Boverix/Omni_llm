@@ -29,10 +29,18 @@ MIGRATIONS = [
         id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, provider TEXT NOT NULL, kind TEXT NOT NULL, score REAL NOT NULL);
     CREATE INDEX judgments_ts ON judgments(ts);
     """,
+    # v3: outcomes replace the judge scores of v2 (derived numbers, never any text): see mie/learning.py
+    """
+    DROP TABLE judgments;
+    CREATE TABLE outcomes(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, provider TEXT NOT NULL, kind TEXT NOT NULL,
+        signal TEXT NOT NULL, good INTEGER NOT NULL);
+    CREATE INDEX outcomes_ts ON outcomes(ts);
+    """,
 ]
 
 
-PURGE_JUDGMENTS = ("DELETE FROM judgments", "DELETE FROM judgments WHERE ts < ?")   # deleted with the rest, not reported
+PURGE_OUTCOMES = ("DELETE FROM outcomes", "DELETE FROM outcomes WHERE ts < ?")   # deleted with the rest, not reported
 PURGE_SQL = {  # constant statements: no string building anywhere near user input
     "runs": ("DELETE FROM runs", "DELETE FROM runs WHERE ts < ?"),
     "calls": ("DELETE FROM calls", "DELETE FROM calls WHERE ts < ?"),
@@ -95,12 +103,12 @@ class Store:
                  json.dumps(report) if keep and report is not None else None))
             return cur.lastrowid
 
-    def add_judgments(self, rows: list[tuple[str, str, float]], ts: float | None = None) -> None:
-        """rows: (provider, task kind, score 0-1). Numbers and names only."""
+    def add_outcomes(self, rows: list[tuple[str, str, str, int]], ts: float | None = None) -> None:
+        """rows: (provider, task kind, signal, good 0/1). Names and numbers only."""
         now = ts or time.time()
         with self._lock:
-            self._db.executemany("INSERT INTO judgments(ts, provider, kind, score) VALUES (?,?,?,?)",
-                                 [(now, p, k, float(sc)) for p, k, sc in rows])
+            self._db.executemany("INSERT INTO outcomes(ts, provider, kind, signal, good) VALUES (?,?,?,?,?)",
+                                 [(now, p, k, s, int(bool(g))) for p, k, s, g in rows])
 
     def purge(self, older_than_ts: float | None = None) -> dict:
         """Delete rows older than a timestamp (or everything). Returns deleted counts."""
@@ -112,10 +120,15 @@ class Store:
                 else:
                     out[table] = self._db.execute(delete_old, (older_than_ts,)).rowcount
             if older_than_ts is None:
-                self._db.execute(PURGE_JUDGMENTS[0])
+                self._db.execute(PURGE_OUTCOMES[0])
             else:
-                self._db.execute(PURGE_JUDGMENTS[1], (older_than_ts,))
+                self._db.execute(PURGE_OUTCOMES[1], (older_than_ts,))
             return out
+
+    def clear_outcomes(self) -> int:
+        """Forget everything learned (the request history stays). Returns the number of rows removed."""
+        with self._lock:
+            return self._db.execute(PURGE_OUTCOMES[0]).rowcount
 
     # -- reads ---------------------------------------------------------------
     def usage_since(self, ts: float) -> dict[str, dict]:
@@ -125,12 +138,12 @@ class Store:
                 (ts,)).fetchall()
         return {p: {"calls": c, "tokens": t} for p, c, t in rows}
 
-    def skill(self, since_ts: float) -> dict[tuple[str, str], tuple[float, int]]:
-        """(provider, task kind) -> (mean judge score 0-1, number of judged answers)."""
+    def outcomes(self, since_ts: float) -> list[tuple]:
+        """(provider, kind, signal, day number, good, total) with one row per provider, kind, signal and day."""
         with self._lock:
-            rows = self._db.execute("SELECT provider, kind, AVG(score), COUNT(*) FROM judgments WHERE ts >= ? "
-                                    "GROUP BY provider, kind", (since_ts,)).fetchall()
-        return {(p, k): (round(m, 3), n) for p, k, m, n in rows}
+            return self._db.execute(
+                "SELECT provider, kind, signal, CAST(ts / 86400 AS INTEGER), SUM(good), COUNT(*) FROM outcomes WHERE ts >= ? "
+                "GROUP BY provider, kind, signal, CAST(ts / 86400 AS INTEGER) LIMIT 100000", (since_ts,)).fetchall()
 
     def metrics(self, since_ts: float) -> dict:
         with self._lock:
