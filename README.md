@@ -90,8 +90,19 @@ count). No agent chooses what runs next, and nothing executes model-generated co
   when enough are available.
 - **Debate guards:** debaters see each other's answers as untrusted data under anonymous labels, are told not to
   concede without a reason, and the budget always keeps one call for the judge.
-- **Honest limits:** the research agent has no web access, so it recalls model knowledge and is told never to invent
-  sources. Review is model-based apart from the arithmetic checks, so "no issues found" is not proof, and a debate
+- **Web research (opt-in):** a request with `"research": true` and `MIE_SEARCH_URL` set searches the web (your search
+  endpoint, `searxng` or `brave` style), fetches up to `MIE_RESEARCH_SOURCES` pages, and gives the models their text as
+  quotations to cite as `[S1]`; statements from memory must be marked `[memory]`. The reply's `research` block lists every
+  source with its address, title, publication date and where that date came from, retrieval time and a content hash, and maps
+  each sentence of the answer to `web` (cites a source, with a word-and-figure check against the page text), `memory` or
+  `uncited`, so web-derived claims stay distinguishable from recollection. Dates are as the pages state them. The user's
+  last message (first 300 characters) goes to your search endpoint, so leave it off for anything private. Pages are fetched
+  over https only, from public addresses only (every resolved address is checked and the checked one is used), with at most
+  three redirects, no compression, size and time limits and text content types only; page text is treated as untrusted
+  data. Not done: following links the model suggests, PDFs, paywalled or script-rendered pages, and checking that a page
+  really says what a sentence claims (the support check is lexical). Without research, the research agent only recalls what
+  the models know and is told never to invent sources.
+- **Honest limits:** review is model-based apart from the deterministic checks, so "no issues found" is not proof, and a debate
   between models with shared training data can reinforce a shared error. Both caveats are included in every response.
 
 ## Checking that your providers really work
@@ -219,7 +230,7 @@ results: treat differences of a few points as noise.
 - `POST /api/chat/stream`: same body, answered as server-sent events (see above)
 - `POST /api/chat` with `{prompt | messages, system?, mode: "single"|"multi"|"consensus"|"auto"|"verify"|"agents"|"debate",
   providers?, privacy?: "any"|"no-training", max_providers?, rounds? (1-3), max_calls? (2-20), temperature?, max_tokens?}`.
-  `grow_on_truncation: true` retries once with double the tokens when a model runs out before answering. `revise_when: "any"|"agreement"|"tool"` controls when verify/agents may overrule a draft. `judge_style: "select"|"synthesize"` makes the consensus/debate judge choose among the answers or rework them. `json_schema` (an object, a documented subset of JSON Schema: type, required, properties, additionalProperties, items, enum, const, minimum, maximum, minLength, maxLength, minItems, maxItems) makes the answer's JSON part of the `assurance` checks. `max_history_tokens` (256-200000) keeps a long `messages` history within an estimated token budget: the oldest turns go first, system messages and the last message always stay, and `history_overflow: "trim"` (default) drops them while `"summarize"` replaces them with a short summary written by one extra provider call (counted in `calls` and `tokens`; if it fails the history is trimmed). What happened is reported in `routing.history`. Provider names are the configured ones, including tier instances such as `groq:strong`.
+  `grow_on_truncation: true` retries once with double the tokens when a model runs out before answering. `revise_when: "any"|"agreement"|"tool"` controls when verify/agents may overrule a draft. `judge_style: "select"|"synthesize"` makes the consensus/debate judge choose among the answers or rework them. `research: true` adds web sources (see Web research). `json_schema` (an object, a documented subset of JSON Schema: type, required, properties, additionalProperties, items, enum, const, minimum, maximum, minLength, maxLength, minItems, maxItems) makes the answer's JSON part of the `assurance` checks. `max_history_tokens` (256-200000) keeps a long `messages` history within an estimated token budget: the oldest turns go first, system messages and the last message always stay, and `history_overflow: "trim"` (default) drops them while `"summarize"` replaces them with a short summary written by one extra provider call (counted in `calls` and `tokens`; if it fails the history is trimmed). What happened is reported in `routing.history`. Provider names are the configured ones, including tier instances such as `groq:strong`.
   Response: `answer`, `results[]`, `routing`, `consensus` and `workflow` (stages, budget, warnings; when applicable), `calls`, `skipped`.
 
 If `APP_TOKEN` is set, send `Authorization: Bearer <token>`.

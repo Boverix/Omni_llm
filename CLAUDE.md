@@ -44,6 +44,10 @@
   and never fetch anything. A verifier is linear-time, bounded, skips what is ambiguous instead of guessing, and reports `weak` for
   results that prove little (a parsing code block). `assurance` keeps agreement, correctness, evidence and consistency apart; with
   no applicable check the status is `unverified`, never `verified`.
+- Web research (`mie/research.py`) is opt-in per request and fixed-step: the query is the user's own words, never model output, and
+  no URL a model suggests is fetched. Page fetching goes through `check_url` (https, port 443, every resolved address public, connect
+  to the checked address) and nothing else; page text is untrusted, delimited, and never executed. Keys travel in headers only.
+  Summaries and run records keep counts, never queries, addresses or page text. Web answers are not cached.
 - Tier instances are named `<name>:<tier>`; anything that derives an env-var name from a provider name must use `Provider.env_name`
   / `model_setting`, not `name.upper()`.
 - Not supported, open ideas: token-by-token streaming (needs provider SSE in the adapter), provider-native JSON mode

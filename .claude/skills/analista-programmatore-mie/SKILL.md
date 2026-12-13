@@ -21,6 +21,7 @@ Act as a senior Python 3.10+ engineer and multi-LLM systems architect. Reply in 
 - `mie/consensus.py`: pure functions (judge prompt, JSON parsing/validation, similarity, heuristic fallback). `mie/orchestrator.py` wires modes (including the quota-aware `auto` decision) and `mie/calls.py` makes the calls. `mie/workflows.py` and `mie/agents.py` hold verify/agents/debate as fixed graphs under a call budget.
 - `mie/history.py` (opt-in `max_history_tokens`: trim or summarize old turns before routing; summaries are untrusted model output, delimited and never given the system role), `mie/store.py`, `mie/telemetry.py`, `mie/quota.py`, `mie/recording.py`: sqlite persistence, usage counters and metrics; `mie/cache.py`: answer cache.
 - `mie/verifiers.py` (deterministic checks: arithmetic, dates, JSON and schema, Python syntax; modular `Verifier` classes, nothing executed) and `mie/assurance.py` (separate measurements: agreement, correctness, evidence, consistency; never one score).
+- `mie/research.py`: opt-in web research (search adapter, locked-down page fetcher, extraction with dates, sources with provenance, claim-to-source mapping). The only code that reaches the open web; keep every fetch behind `check_url`.
 - `mie/evaluate.py` and `eval/questions.jsonl`: the evaluation harness; any claim that a mode "beats" another must come from it.
 - Model ids come only from env (`<NAME>_MODEL`, extra instances `<NAME>_MODEL_<TIER>` named `<name>:<tier>`). Keep providers interchangeable.
 

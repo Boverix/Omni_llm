@@ -11,6 +11,7 @@ from mie.calls import Budget, _call, _call_grow, _fan_out, judge_results, total_
 from mie.assurance import build as build_assurance
 from mie.history import fit_history
 from mie.providers.base import Provider
+from mie.research import augment, gather, map_claims
 from mie.learning import estimate
 from mie.routing import classify, headroom, rank
 from mie.schemas import ChatRequest, ChatResponse, ProviderResult
@@ -80,8 +81,16 @@ async def run_chat(
 ) -> ChatResponse:
     """One chat. With `max_history_tokens` the conversation is first fitted to the budget (a summary call, if asked for,
     is counted in `calls` and `tokens` and reported in `routing["history"]`)."""
+    asked = req
     req, note, extra_calls, extra_tokens = await fit_history(req, providers, timeout)
+    sources, research_note = [], None
+    if req.research:      # the search uses the user's own words, not the trimmed or summarized history
+        sources, research_note = await gather(asked, os.environ)
+        if sources:
+            req = augment(req, sources)
     resp = await _route_and_run(req, providers, timeout, rng)
+    if research_note is not None:
+        resp.research = {**research_note, **(map_claims(resp.answer, sources) if sources else {})}
     try:
         resp.assurance = build_assurance(req, resp)       # deterministic, no provider calls; it must never break an answer
     except Exception:

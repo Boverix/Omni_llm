@@ -33,6 +33,8 @@ def summarize(resp: ChatResponse, cache_state: str | None = None) -> dict:
         meta.update(workflow=w.get("name"), revised=bool(w.get("revised")), converged=bool(w.get("converged")),
                     rounds_run=w.get("rounds_run"), warnings=len(w.get("warnings", [])),
                     tool_mismatches=sum(1 for t in w.get("tool_checks", []) if t.get("match") is False))
+    if resp.research:      # counts only: neither the query nor any address or page text is stored
+        meta["research"] = {"sources": len(resp.research.get("sources", [])), **(resp.research.get("summary") or {})}
     if resp.assurance:
         meta["verification"] = resp.assurance["correctness"]["status"]
     if c:
