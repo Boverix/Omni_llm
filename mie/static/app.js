@@ -65,6 +65,7 @@ $("send").onclick=async()=>{
   const prompt=$("prompt").value.trim();if(!prompt)return;
   $("send").disabled=true;$("send").setAttribute("aria-busy","true");$("stop").hidden=false;runId=null;$("status").textContent="Working…";$("out").innerHTML="";$("final").innerHTML="";
   const body={prompt,mode:$("mode").value,privacy:$("privacy").value,allow_sensitive:$("allowsens").checked,revise_when:$("revise").value,temperature:$("det").checked?0:undefined,providers:selected.size===allCount?undefined:[...selected]};
+  body.max_tokens=Number($("maxtok").value);body.grow_on_truncation=$("grow").checked;
   if($("live").checked&&$("tokens").checked)body.stream_tokens=true;
   if($("convo").checked)body.conversation_id=convoId||"new";
   try{

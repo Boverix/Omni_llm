@@ -157,6 +157,7 @@ can only lengthen a wait; if it asks for more than 10 s the request fails over i
 - **In the web page**: *live progress* + *stream text* show each provider's text as it is written, *Stop* cancels the run, and
   *conversation* keeps a thread (*New conversation* starts another).
   The page follows the Web Interface Guidelines checklist (labels, skip link, live status region, visible focus, Ctrl/⌘+Enter to send).
+  *Up to N tokens* and *retry when cut off* set `max_tokens` and `grow_on_truncation` (defaults 4096 and on; the API default stays 1024).
 - **Cancellation**: closing the connection, or `POST /api/chat/cancel {"request_id": "..."}` (the id is in the `start` event),
   stops new provider attempts and closes the ones in flight. A cancelled run is not cached and does not count against a provider.
 - **Conversations**: `{"prompt": "...", "conversation_id": "new" | "<id>"}` keeps the history on the server (the response has
